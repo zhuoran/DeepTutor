@@ -1,0 +1,2 @@
+id,version,origin,source_ref,source_locator,objective_refs,edition_id,stem,options,figures,family_id,uses,answer_key
+pep_g5u_p8_ex2,1,authoritative,"{""id"": ""src_smartedu_g5u_p8"", ""version"": 1}",书页8·例2：0.72×60=____；仅抄题面，未把整页算法/答案作为学生图示,"[{""id"": ""obj_pep_g5u_p8_decimal_integer"", ""version"": 1}]",smartedu:d0d6252f-2233-4f66-9ac9-440638d56fec@2026-09-01,0.72×60=____,{},[],,"[""learning""]",pep_g5u_p8_ex2_v1

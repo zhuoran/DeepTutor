@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "package_id": "student_today_unapproved_reference_sample",
+  "kind": "content",
+  "scope": {
+    "subject": "数学",
+    "grade": 5,
+    "semester": "上",
+    "edition_id": "smartedu:d0d6252f-2233-4f66-9ac9-440638d56fec@2026-09-01",
+    "unit": "小数乘法"
+  },
+  "files": {
+    "items.csv": "49ea457f45676547ef1342f7cd75e364395a2ba3daf6ef7b3ec4fdfd2037640e",
+    "objectives.csv": "7909e36a892599739299c5d59fc84557b59737c820972bb29110efbee429a949",
+    "reviews.json": "0f6ca2f4b221fa456d1624aa67ee422939ea4d0aa80f49a71587c27fb34b54a9",
+    "sources.csv": "10b40c151fe3926d3761e73f587241d238c907d34ed5cb85d0811699ed59804c",
+    "status_events.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "teacher_answers.json": "f43c1a7635e5b1c4ba5f95c5eead13b8e4c17823799c3e52a4552f336adb5bf8"
+  }
+}

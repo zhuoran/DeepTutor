@@ -1,0 +1,273 @@
+"""P0a 学生今日任务：注册表 + 内容门 + 学生安全投影（全部只读）。
+
+规则（Z08B §4）：
+- 注册表只做服务端定位；每次请求重读当前包、核 manifest SHA 与 content_check 现状；
+  不缓存批准结论（撤回即时生效）。
+- assignment_ref + task_digest 绑定 package_manifest_sha256；definition.source_digest
+  是源草案报告SHA，与包 manifest SHA 无关，不参与绑定比较。
+- learning_content_refs 逐项精确存在且 learning 用途获批才 ready；
+  任何缺口 → pending_content（待备课），不暴露内部路径/题面/答案。
+- 所有任务 release_ready 恒 False；engineering_simulation 台账只作内部模拟。
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+
+from . import ledger_core
+from .content_check_core import check_package
+
+
+class RegistryConfigError(Exception):
+    """注册表配置缺失/非法 —— 503。"""
+
+
+class LedgerReadError(Exception):
+    """台账缺失/损坏/校验失败 —— 503。"""
+
+
+_VISIBLE_STATUSES = ("issued", "in_progress", "awaiting_check", "needs_support", "paused")
+
+_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, private",
+    "Pragma": "no-cache",
+    "Vary": "Authorization, Cookie",
+}
+
+
+def no_store_headers() -> dict:
+    return dict(_NO_STORE_HEADERS)
+
+
+# ---------- 注册表 ----------
+
+def _strict_json_loads(raw: str) -> dict:
+    def unique(pairs):
+        result: dict = {}
+        for key, value in pairs:
+            if key in result:
+                raise RegistryConfigError("duplicate_json_key")
+            result[key] = value
+        return result
+
+    try:
+        data = json.loads(raw, object_pairs_hook=unique)
+    except RegistryConfigError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise RegistryConfigError("invalid_json") from exc
+    if not isinstance(data, dict):
+        raise RegistryConfigError("invalid_json")
+    return data
+
+
+def _hex64(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def load_registry(path_str: str | None) -> dict[tuple[str, str], dict]:
+    """返回 (assignment_ref.id, task_digest) -> entry；严格校验。"""
+    if not path_str:
+        raise RegistryConfigError("config_missing")
+    try:
+        raw = Path(path_str).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RegistryConfigError("config_read_error") from exc
+    data = _strict_json_loads(raw)
+    if set(data) != {"schema_version", "entries"} or type(data["schema_version"]) is not int or data["schema_version"] != 1:
+        raise RegistryConfigError("invalid_schema")
+    if not isinstance(data["entries"], list):
+        raise RegistryConfigError("invalid_schema")
+    entries: dict[tuple[str, str], dict] = {}
+    for item in data["entries"]:
+        base = {"assignment_ref", "task_digest", "package_root", "package_manifest_sha256"}
+        allowed = base | {"engineering_fixture"}
+        if not isinstance(item, dict) or not base <= set(item) <= allowed:
+            raise RegistryConfigError("unknown_fields")
+        if not ledger_core.identifier(item["assignment_ref"]):
+            raise RegistryConfigError("invalid_assignment_ref")
+        if not _hex64(item["task_digest"]) or not _hex64(item["package_manifest_sha256"]):
+            raise RegistryConfigError("invalid_digest")
+        if not isinstance(item["package_root"], str) or not item["package_root"]:
+            raise RegistryConfigError("invalid_package_root")
+        if not isinstance(item.get("engineering_fixture", False), bool):
+            raise RegistryConfigError("invalid_fixture_flag")
+        key = (item["assignment_ref"], item["task_digest"])
+        if key in entries:
+            raise RegistryConfigError("duplicate_entry")
+        entries[key] = item
+    return entries
+
+
+# ---------- 内容门 ----------
+
+def _read_items(raw: bytes) -> dict[tuple[str, int], dict]:
+    items: dict[tuple[str, int], dict] = {}
+    with io.StringIO(raw.decode("utf-8"), newline="") as fh:
+        for row in csv.DictReader(fh):
+            items[(row["id"], int(row["version"]))] = row
+    return items
+
+
+def _current_status(status_events: list[dict], ref: dict) -> dict | None:
+    current = None
+    for row in status_events:
+        if row.get("subject_ref") != ref:
+            continue
+        current = row
+    return current
+
+
+def _learning_approved(item_row: dict, status_events: list[dict]) -> bool:
+    try:
+        uses = json.loads(item_row.get("uses") or "[]")
+    except ValueError:
+        return False
+    if not isinstance(uses, list) or "learning" not in uses:
+        return False
+    ref = {"id": item_row["id"], "version": int(item_row["version"])}
+    status = _current_status(status_events, ref)
+    if not status or status.get("event_type") != "approved":
+        return False
+    scope_uses = status.get("scope_uses")
+    return isinstance(scope_uses, list) and "learning" in scope_uses
+
+
+def _package_path(root: Path, name: str) -> Path:
+    # 必须在复制前校验路径；快照检查器无法识别原包中的符号链接。
+    if (not isinstance(name, str) or not name.strip() or "\\" in name
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)
+            or PurePosixPath(name).is_absolute() or PurePosixPath(name).as_posix() != name
+            or any(part in ("", ".", "..") for part in name.split("/"))):
+        raise ValueError("unsafe package path")
+    path = root
+    for part in PurePosixPath(name).parts:
+        path = path / part
+        if path.is_symlink():
+            raise ValueError("package symlink")
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError("outside package")
+    return path
+
+
+def resolve_content(entry: dict | None, content_refs: list[dict], objective_ref: dict) -> tuple[str, str]:
+    """返回 (content_state, content_state_code)；绝不返回内容本体。"""
+    if entry is None:
+        return "pending_content", "not_registered"
+    package_root = Path(entry["package_root"]).absolute()
+    try:
+        if package_root.is_symlink() or not package_root.is_dir():
+            raise ValueError("unsafe package root")
+        manifest_path = _package_path(package_root, "manifest.json")
+        manifest_bytes = manifest_path.read_bytes()
+        current_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    except (OSError, ValueError, RuntimeError):
+        return "pending_content", "package_unreadable"
+    if current_sha != entry["package_manifest_sha256"]:
+        return "pending_content", "manifest_mismatch"
+    try:
+        manifest = ledger_core.load_json(manifest_bytes.decode("utf-8"))
+        files = manifest["files"]
+        if not isinstance(files, dict):
+            raise ValueError("invalid files")
+        buffers = {}
+        for name, digest in files.items():
+            if name == "manifest.json" or not _hex64(digest):
+                raise ValueError("invalid file digest")
+            raw = _package_path(package_root, name).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest:
+                return "pending_content", "manifest_mismatch"
+            buffers[name] = raw
+        # shortcut: 小包每次复制校验；容量验收前换成不可变版本目录，不能缓存审批结论。
+        with TemporaryDirectory(prefix="student-content-") as directory:
+            snapshot = Path(directory)
+            (snapshot / "manifest.json").write_bytes(manifest_bytes)
+            for name, raw in buffers.items():
+                target = snapshot / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+            result = check_package(snapshot)
+        if result.get("errors") or result.get("gaps") or result.get("publishable") is not True:
+            return "pending_content", "check_not_approved"
+        if (manifest_path.read_bytes() != manifest_bytes
+                or any(hashlib.sha256(_package_path(package_root, name).read_bytes()).hexdigest() != digest
+                       for name, digest in files.items())):
+            return "pending_content", "manifest_mismatch"
+        items = _read_items(buffers["items.csv"])
+        status_events = ledger_core.load_json(buffers["status_events.json"].decode("utf-8"))
+        if not isinstance(status_events, list):
+            raise ValueError("status_events not a list")
+    except (OSError, ValueError, KeyError, UnicodeError, TypeError, RuntimeError):
+        return "pending_content", "package_unreadable"
+    for ref in content_refs:
+        row = items.get((ref["id"], ref["version"]))
+        if row is None:
+            return "pending_content", "content_ref_missing"
+        if not _learning_approved(row, status_events):
+            return "pending_content", "content_ref_not_approved"
+        if objective_ref not in ledger_core.load_json(row["objective_refs"]):
+            return "pending_content", "objective_ref_mismatch"
+    return "ready", "ok"
+
+
+# ---------- 台账读取与投影 ----------
+
+def read_student_tasks(db_path: str | None, student_id: str) -> list[dict]:
+    """只读重放台账并返回学生安全投影；库缺失/损坏 → LedgerReadError。"""
+    if not db_path:
+        raise LedgerReadError("db_not_configured")
+    from pathlib import Path as _P
+    if not _P(db_path).exists():
+        raise LedgerReadError("db_missing")
+    try:
+        tasks = ledger_core.read_tasks(db_path)
+    except ledger_core.LedgerError as exc:
+        raise LedgerReadError(str(exc)) from exc
+    visible = []
+    for key, task in sorted(tasks.items()):
+        if key[0] != student_id or task["status"] not in _VISIBLE_STATUSES:
+            continue
+        definition = task.get("definition") or {}
+        visible.append({
+            "assignment_ref": dict(task["assignment_ref"]),
+            "status": task["status"],
+            "paused": task["status"] == "paused",
+            "attempt_count": len(task.get("attempts", {})),
+            "intervention_count": len(task.get("interventions", {})),
+            "_task_digest": task["task_digest"],
+            "_content_refs": list(definition.get("learning_content_refs", [])),
+            "_objective_ref": dict(definition["objective_ref"]),
+        })
+    return visible
+
+
+def project_response(visible: list[dict], registry: dict) -> dict:
+    tasks = []
+    for item in visible:
+        entry = registry.get((item["assignment_ref"]["id"], item["_task_digest"]))
+        content_state, code = resolve_content(entry, item["_content_refs"], item["_objective_ref"])
+        tasks.append({
+            "assignment_ref": {"id": item["assignment_ref"]["id"], "version": item["assignment_ref"]["version"]},
+            "status": item["status"],
+            "paused": item["paused"],
+            "attempt_count": item["attempt_count"],
+            "intervention_count": item["intervention_count"],
+            "content_state": content_state,
+            "content_state_code": code,
+            "release_ready": False,
+        })
+    state = "ready" if tasks else "empty"
+    return {
+        "state": state,
+        "student_view": {
+            "title": "学习任务",
+            "note": "显示待完成任务，暂未按日期筛选；内部模拟记录（engineering_simulation）。",
+            "engineering_simulation": True,
+        },
+        "tasks": tasks,
+    }

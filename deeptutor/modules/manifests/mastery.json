@@ -17,7 +17,9 @@
     "deeptutor/api/routers/mastery_path.py",
     "deeptutor/tools/mastery_nav.py",
     "deeptutor/tools/mastery_tool.py",
-    "deeptutor/services/mastery_hints.py"
+    "deeptutor/services/mastery_hints.py",
+    "deeptutor/student_today",
+    "deeptutor/api/routers/student_today.py"
   ],
   "capabilities": {
     "mastery_path": {
@@ -166,6 +168,17 @@
       },
       "auth": "public",
       "order": 623
+    },
+    {
+      "reference": "deeptutor.api.routers.student_today:router",
+      "options": {
+        "prefix": "/api",
+        "tags": [
+          "student-today"
+        ]
+      },
+      "auth": "learning",
+      "order": 603
     }
   ],
   "commands": [],

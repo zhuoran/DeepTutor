@@ -1,0 +1,26 @@
+[
+  {
+    "id": "ai_review_pep_p8_ex2_v1",
+    "item_ref": {
+      "id": "pep_g5u_p8_ex2",
+      "version": 1
+    },
+    "actor": {
+      "kind": "ai",
+      "id": "Codex"
+    },
+    "at": "2026-11-21T16:15:49+08:00",
+    "checks": {
+      "source": "pass",
+      "edition": "pending",
+      "completeness": "pass",
+      "answer_method": "pass"
+    },
+    "findings": [
+      "Codex逐图核对官方图像13，印刷页码8，题面自足无必需题图；答案与原页一致，Decimal复算43.2。",
+      "资源快照锚点不是纸本ISBN、版次或河南学校采用证明。",
+      "家族/跨源近重复与先修映射未核；仅learning，不占诊断或保留验收题量。",
+      "评分为助手草稿，尚未由真实内容责任人审定；没有人工批准。"
+    ]
+  }
+]

@@ -1,0 +1,2 @@
+id,version,name,grade,semester,edition_id,unit,role,source_ref,source_locator,prerequisite_refs,mapping_status
+obj_pep_g5u_p8_decimal_integer,1,小数乘整数：乘整数整十数与积末尾0的处理,5,上,smartedu:d0d6252f-2233-4f66-9ac9-440638d56fec@2026-09-01,小数乘法,target,"{""id"": ""src_smartedu_g5u_p8"", ""version"": 1}",书页8例2及紧接的算理说明；细目标拆分为助手整理，尚未纳入全册映射,[],pending

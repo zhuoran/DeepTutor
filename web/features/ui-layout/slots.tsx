@@ -1,6 +1,9 @@
 "use client";
 
 import { useUiLayout } from "@/hooks/useUiLayout";
+import Link from "next/link";
+import { useTranslation } from "react-i18next";
+import { scopedUrl } from "@/lib/workspace-scope";
 import type { UiLayout } from "@/lib/ui-layout";
 import { classicSlots } from "./classic";
 import { modernSlots } from "./modern";
@@ -29,5 +32,6 @@ export function LayoutPageBar() {
 
 export function LayoutLearningHome() {
   const { LearningHome } = useSlots();
-  return <LearningHome />;
+  const { t } = useTranslation();
+  return <><nav className="px-4 pt-4" aria-label={t("Learning tasks")}><Link className="inline-flex rounded-lg border px-4 py-2 text-sm font-medium" href={scopedUrl("/learning/today")}>{t("Learning tasks")}</Link></nav><LearningHome /></>;
 }
