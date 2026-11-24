@@ -20,9 +20,13 @@ def module_app(monkeypatch):
     from deeptutor.api import module_routes
     from deeptutor.api.router_loader import RouterLoader
     manifest = json.loads((Path(__file__).parents[2] / 'deeptutor/modules/manifests/mastery.json').read_text())
-    row = next(x for x in manifest['routes'] if x['reference'] == 'deeptutor.api.routers.student_today:router')
-    assert row['auth'] == 'learning'
-    monkeypatch.setattr(module_routes, 'manifests', lambda: {'mastery': {'routes': [row]}})
+    references = {
+        'deeptutor.api.routers.student_today:router',
+        'deeptutor.api.routers.student_today_items:router',
+    }
+    routes = [row for row in manifest['routes'] if row['reference'] in references]
+    assert len(routes) == 2 and all(row['auth'] == 'learning' for row in routes)
+    monkeypatch.setattr(module_routes, 'manifests', lambda: {'mastery': {'routes': routes}})
     monkeypatch.setattr(module_routes, 'module_enabled', lambda _: True)
     application = FastAPI()
     module_routes.mount_module_routes(application, RouterLoader(application))
@@ -62,6 +66,23 @@ def test_module_auth_errors_have_private_headers(module_case):
         assert response.headers.get('cache-control') == 'no-store, private'
         assert response.headers.get('pragma') == 'no-cache'
         assert {'authorization', 'cookie'} <= set(v.strip().lower() for v in response.headers.get('vary', '').split(','))
+
+
+@pytest.mark.parametrize('method,subpath,expected', [('POST', 'items', 409), ('POST', 'submit', 409), ('GET', 'review', 200)])
+def test_module_task_actions_require_chat_surface(module_case, method, subpath, expected):
+    client, headers = module_case
+    for learner, expected_status in [('alice', expected), ('bob', 403)]:
+        ref = {'id': f'asg_{learner}', 'version': 1}
+        values = {'params': {'assignment_id': ref['id']}} if method == 'GET' else {
+            'json': {'assignment_ref': ref},
+        }
+        if subpath == 'submit':
+            values['json'].update(item={'id': 'eng_item', 'version': 1}, answer='1',
+                                  attempt_id='eng_attempt', content_manifest_sha256='0' * 64)
+        response = client.request(method, f'/api/student-today/{subpath}', headers=headers[learner], **values)
+        assert response.status_code == expected_status, response.text
+        if learner == 'alice' and expected == 409:
+            assert response.json()['detail']['code'] == 'pending_content'
 
 
 def rehash(pkg):

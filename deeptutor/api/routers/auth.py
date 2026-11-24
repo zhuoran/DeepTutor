@@ -718,7 +718,12 @@ def _learning_surface_for_path(
     path: str, method: str = "GET", *, route_path: str | None = None
 ) -> str:
     normalized = "/" + str(path or "").lstrip("/")
-    if method.upper() == "GET" and normalized == "/api/student-today/tasks":
+    if (method.upper(), normalized) in {
+        ("GET", "/api/student-today/tasks"),
+        ("GET", "/api/student-today/review"),
+        ("POST", "/api/student-today/items"),
+        ("POST", "/api/student-today/submit"),
+    }:
         return "chat"
     for root, surface in (
         ("/api/reading", "reading"),
