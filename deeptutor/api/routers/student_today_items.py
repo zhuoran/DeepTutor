@@ -1,0 +1,233 @@
+"""Open, answer and review one numeric item in an isolated student task."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+import os
+from pathlib import Path
+import re
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, ConfigDict, Field
+
+from deeptutor.api.routers.auth import require_auth
+from deeptutor.api.routers.student_today import PrivateTaskRoute, _err
+from deeptutor.multi_user.context import get_current_user
+from deeptutor.student_today import ledger_core
+from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
+from deeptutor.student_today.service import (
+    RegistryConfigError,
+    load_registry,
+    resolve_content_snapshot,
+)
+
+router = APIRouter(route_class=PrivateTaskRoute)
+_ACTIVE = {"issued", "in_progress", "awaiting_check", "needs_support"}
+_ID = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+_RESPONSE_PREFIX = "resp_today_"
+_MAX_ANSWER_LENGTH = 32
+
+
+class AssignmentRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(pattern=_ID)
+    version: int = Field(gt=0, strict=True)
+
+
+class OpenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assignment_ref: AssignmentRef
+
+
+class SubmitRequest(OpenRequest):
+    item: AssignmentRef
+    answer: str = Field(min_length=1, max_length=_MAX_ANSWER_LENGTH)
+    attempt_id: str = Field(pattern=_ID)
+    content_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def _student(payload) -> str:
+    user = get_current_user()
+    if payload is None or not user or not user.id or user.id == "local-admin":
+        raise _err(403, "auth_disabled", "学生任务需要有效登录。")
+    try:
+        student = load_binding(binding_path_from_env()).get(user.id)
+    except BindingConfigError:
+        raise _err(503, "binding_config_error", "绑定配置异常。") from None
+    if student is None:
+        raise _err(403, "unbound", "当前账号未绑定学生身份。")
+    return student
+
+
+def _db_path() -> Path:
+    path = os.environ.get("STUDENT_TODAY_LEDGER_DB")
+    if not path or not Path(path).is_file():
+        raise _err(503, "ledger_error", "学习台账暂不可用。")
+    return Path(path)
+
+
+def _task(tasks: dict, student: str, ref: dict) -> dict:
+    task = tasks.get(ledger_core.task_key(student, ref))
+    if task is None or task["status"] == "draft":
+        raise _err(404, "task_not_found", "任务不存在或尚未下发。")
+    return task
+
+
+def _numeric(text: str) -> Decimal:
+    value = text.strip()
+    if len(value) > _MAX_ANSWER_LENGTH or not _NUMBER.fullmatch(value):
+        raise ValueError("invalid numeric answer")
+    return Decimal(value)
+
+
+def _open_numeric_item(task: dict) -> tuple[dict, str, Decimal]:
+    if task["status"] not in _ACTIVE:
+        raise _err(409, "task_not_active", "任务当前不可作答。")
+    try:
+        registry = load_registry(os.environ.get("STUDENT_TODAY_REGISTRY") or None)
+    except RegistryConfigError:
+        raise _err(503, "registry_config_error", "内容注册异常。") from None
+    entry = registry.get((task["assignment_ref"]["id"], task["task_digest"]))
+    if entry is None or entry.get("engineering_fixture") is not True:
+        raise _err(409, "pending_content", "内容尚未备好或暂无工程样板。")
+    definition = task["definition"]
+    refs = definition["learning_content_refs"]
+    if len(refs) != 1:
+        raise _err(409, "pending_content", "此入口只提供一道数值题。")
+    state, _, snapshot = resolve_content_snapshot(entry, refs, definition["objective_ref"])
+    if state != "ready" or snapshot is None:
+        raise _err(409, "pending_content", "内容校验未通过，请联系教练。")
+    ref = refs[0]
+    items, files = snapshot
+    row = items[(ref["id"], ref["version"])]
+    try:
+        teacher = ledger_core.load_json(files["teacher_answers.json"].decode("utf-8"))
+        expected = _numeric(teacher[row["answer_key"]]["answer"])
+    except (KeyError, ValueError, AttributeError, TypeError):
+        raise _err(409, "pending_content", "此任务暂不具备数值判分条件。") from None
+    if ledger_core.load_json(row["options"]) or ledger_core.load_json(row["figures"]):
+        raise _err(409, "pending_content", "此任务暂不具备数值作答条件。")
+    return {**ref, "stem": row["stem"]}, entry["package_manifest_sha256"], expected
+
+
+def _record(db, tasks: dict, student: str, ref: dict, now: str, kind: str, payload: dict) -> None:
+    event = {
+        "schema_version": 1, "event_id": "ev_today_" + uuid4().hex,
+        "student_id": student, "assignment_ref": ref, "at": now,
+        "actor": {"kind": "student", "id": student}, "event_type": kind, "payload": payload,
+    }
+    ledger_core.apply(tasks, event)
+    db.execute("INSERT INTO events(event_id, payload) VALUES (?, ?)",
+               (event["event_id"], ledger_core.canonical(event)))
+
+
+def _submission_result(attempt_id: str, original: dict, duplicate: bool, count: int) -> dict:
+    return {
+        "attempt_id": attempt_id, "result": original["result"],
+        "response_ref": original["response_ref"], "duplicate": duplicate, "attempt_count": count,
+        "engineering_simulation": True,
+    }
+
+
+@router.post("/student-today/items")
+def open_item(body: OpenRequest, payload=Depends(require_auth)) -> dict:
+    student = _student(payload)
+    ref = body.assignment_ref.model_dump()
+    try:
+        task = _task(ledger_core.read_tasks(_db_path()), student, ref)
+        item, content_sha, _ = _open_numeric_item(task)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "学习台账暂不可用。") from None
+    return {
+        "item": item,
+        "binding": {
+            "student_id": student, "assignment_ref": ref,
+            "item_ref": {"id": item["id"], "version": item["version"]},
+            "content_manifest_sha256": content_sha,
+        },
+        "answer_format": {"kind": "numeric", "max_length": _MAX_ANSWER_LENGTH},
+        "engineering_simulation": True,
+    }
+
+
+@router.post("/student-today/submit")
+def submit_answer(body: SubmitRequest, payload=Depends(require_auth)) -> dict:
+    student = _student(payload)
+    ref = body.assignment_ref.model_dump()
+    item_ref = body.item.model_dump()
+    try:
+        answer = _numeric(body.answer)
+    except ValueError:
+        raise _err(422, "invalid_answer", "请输入有限的十进制数值。") from None
+
+    try:
+        # Recheck the latest task and validated content under the same lock as both writes.
+        with ledger_core.connection(_db_path(), write=True) as db:
+            tasks, _ = ledger_core.replay(db)
+            task = _task(tasks, student, ref)
+            item, content_sha, expected = _open_numeric_item(task)
+            if item_ref != {"id": item["id"], "version": item["version"]} or body.content_manifest_sha256 != content_sha:
+                raise _err(409, "stale_item", "题目版本已变化，请重新打开任务。")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS responses ("
+                "response_ref TEXT PRIMARY KEY, answer TEXT NOT NULL, manifest_sha TEXT NOT NULL)"
+            )
+            prior = task["attempts"].get(body.attempt_id)
+            if prior is not None:
+                original = prior["original"]
+                row = db.execute("SELECT answer, manifest_sha FROM responses WHERE response_ref=?",
+                                 (original["response_ref"],)).fetchone()
+                if row != (body.answer, content_sha) or original["item_ref"] != item_ref:
+                    raise _err(409, "attempt_conflict", "同一提交编号已有不同内容。")
+                return _submission_result(body.attempt_id, original, True, len(task["attempts"]))
+
+            now = datetime.now(timezone.utc).isoformat()
+            if task["status"] == "issued":
+                _record(db, tasks, student, ref, now, "state_changed", {
+                    "from_status": "issued", "to_status": "in_progress", "reason": "first submission",
+                })
+            original = {
+                "started_at": now, "ended_at": now, "attempt_id": body.attempt_id, "item_ref": item_ref,
+                "phase": "learning", "result": "correct" if answer == expected else "incorrect",
+                "response_ref": _RESPONSE_PREFIX + uuid4().hex,
+            }
+            _record(db, tasks, student, ref, now, "attempt_recorded", original)
+            db.execute("INSERT INTO responses(response_ref, answer, manifest_sha) VALUES (?, ?, ?)",
+                       (original["response_ref"], body.answer, content_sha))
+            return _submission_result(body.attempt_id, original, False, len(task["attempts"]))
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "作答未能保存，请重试。") from None
+
+
+@router.get("/student-today/review")
+def review(
+    assignment_id: str = Query(pattern=_ID), assignment_version: int = Query(1, gt=0),
+    payload=Depends(require_auth),
+) -> dict:
+    student = _student(payload)
+    ref = {"id": assignment_id, "version": assignment_version}
+    try:
+        with ledger_core.connection(_db_path()) as db:
+            tasks, _ = ledger_core.replay(db)
+            task = _task(tasks, student, ref)
+            attempts = []
+            for attempt_id, attempt in task["attempts"].items():
+                original = attempt["original"]
+                response_ref = original["response_ref"]
+                answer = None
+                if response_ref.startswith(_RESPONSE_PREFIX):
+                    row = db.execute("SELECT answer FROM responses WHERE response_ref=?", (response_ref,)).fetchone()
+                    ledger_core.require(row is not None, "missing_response")
+                    answer = row[0]
+                attempts.append({
+                    "attempt_id": attempt_id, "answer": answer, "result": original["result"],
+                    "item_ref": original["item_ref"], "at": original["ended_at"],
+                })
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "作答记录暂不可用。") from None
+    return {
+        "assignment_ref": ref, "status": task["status"], "attempts": attempts, "engineering_simulation": True,
+    }

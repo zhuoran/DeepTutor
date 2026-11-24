@@ -155,10 +155,12 @@ def _package_path(root: Path, name: str) -> Path:
     return path
 
 
-def resolve_content(entry: dict | None, content_refs: list[dict], objective_ref: dict) -> tuple[str, str]:
-    """返回 (content_state, content_state_code)；绝不返回内容本体。"""
+def resolve_content_snapshot(
+    entry: dict | None, content_refs: list[dict], objective_ref: dict,
+) -> tuple[str, str, tuple[dict, dict] | None]:
+    """获取校验通过的服务端快照。题面和判分均使用同一份已校验字节。"""
     if entry is None:
-        return "pending_content", "not_registered"
+        return "pending_content", "not_registered", None
     package_root = Path(entry["package_root"]).absolute()
     try:
         if package_root.is_symlink() or not package_root.is_dir():
@@ -167,9 +169,9 @@ def resolve_content(entry: dict | None, content_refs: list[dict], objective_ref:
         manifest_bytes = manifest_path.read_bytes()
         current_sha = hashlib.sha256(manifest_bytes).hexdigest()
     except (OSError, ValueError, RuntimeError):
-        return "pending_content", "package_unreadable"
+        return "pending_content", "package_unreadable", None
     if current_sha != entry["package_manifest_sha256"]:
-        return "pending_content", "manifest_mismatch"
+        return "pending_content", "manifest_mismatch", None
     try:
         manifest = ledger_core.load_json(manifest_bytes.decode("utf-8"))
         files = manifest["files"]
@@ -181,7 +183,7 @@ def resolve_content(entry: dict | None, content_refs: list[dict], objective_ref:
                 raise ValueError("invalid file digest")
             raw = _package_path(package_root, name).read_bytes()
             if hashlib.sha256(raw).hexdigest() != digest:
-                return "pending_content", "manifest_mismatch"
+                return "pending_content", "manifest_mismatch", None
             buffers[name] = raw
         # shortcut: 小包每次复制校验；容量验收前换成不可变版本目录，不能缓存审批结论。
         with TemporaryDirectory(prefix="student-content-") as directory:
@@ -193,26 +195,32 @@ def resolve_content(entry: dict | None, content_refs: list[dict], objective_ref:
                 target.write_bytes(raw)
             result = check_package(snapshot)
         if result.get("errors") or result.get("gaps") or result.get("publishable") is not True:
-            return "pending_content", "check_not_approved"
+            return "pending_content", "check_not_approved", None
         if (manifest_path.read_bytes() != manifest_bytes
                 or any(hashlib.sha256(_package_path(package_root, name).read_bytes()).hexdigest() != digest
                        for name, digest in files.items())):
-            return "pending_content", "manifest_mismatch"
+            return "pending_content", "manifest_mismatch", None
         items = _read_items(buffers["items.csv"])
         status_events = ledger_core.load_json(buffers["status_events.json"].decode("utf-8"))
         if not isinstance(status_events, list):
             raise ValueError("status_events not a list")
     except (OSError, ValueError, KeyError, UnicodeError, TypeError, RuntimeError):
-        return "pending_content", "package_unreadable"
+        return "pending_content", "package_unreadable", None
     for ref in content_refs:
         row = items.get((ref["id"], ref["version"]))
         if row is None:
-            return "pending_content", "content_ref_missing"
+            return "pending_content", "content_ref_missing", None
         if not _learning_approved(row, status_events):
-            return "pending_content", "content_ref_not_approved"
+            return "pending_content", "content_ref_not_approved", None
         if objective_ref not in ledger_core.load_json(row["objective_refs"]):
-            return "pending_content", "objective_ref_mismatch"
-    return "ready", "ok"
+            return "pending_content", "objective_ref_mismatch", None
+    return "ready", "ok", (items, buffers)
+
+
+def resolve_content(entry: dict | None, content_refs: list[dict], objective_ref: dict) -> tuple[str, str]:
+    """列表只返回内容状态。"""
+    state, code, _ = resolve_content_snapshot(entry, content_refs, objective_ref)
+    return state, code
 
 
 # ---------- 台账读取与投影 ----------
@@ -251,7 +259,7 @@ def project_response(visible: list[dict], registry: dict) -> dict:
     for item in visible:
         entry = registry.get((item["assignment_ref"]["id"], item["_task_digest"]))
         content_state, code = resolve_content(entry, item["_content_refs"], item["_objective_ref"])
-        tasks.append({
+        task = {
             "assignment_ref": {"id": item["assignment_ref"]["id"], "version": item["assignment_ref"]["version"]},
             "status": item["status"],
             "paused": item["paused"],
@@ -260,7 +268,10 @@ def project_response(visible: list[dict], registry: dict) -> dict:
             "content_state": content_state,
             "content_state_code": code,
             "release_ready": False,
-        })
+        }
+        if content_state == "ready" and entry and entry.get("engineering_fixture") is True:
+            task["can_answer"] = item["status"] in {"issued", "in_progress", "awaiting_check", "needs_support"}
+        tasks.append(task)
     state = "ready" if tasks else "empty"
     return {
         "state": state,

@@ -1,5 +1,5 @@
 {
-  "fingerprint": "22b57c8241b74df4f71d708d61cf06098ed91cae897b8474f7a167f5b5836fdb",
+  "fingerprint": "8d3de2d1a8f6470df398c740f8005ddb4057266af9d8d1b7c17bed121d42f931",
   "routers": {
     "deeptutor.api.routers.auth:router": [
       {
@@ -1494,6 +1494,32 @@
       {
         "path": "/student-today/tasks",
         "name": "student_today_tasks",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      }
+    ],
+    "deeptutor.api.routers.student_today_items:router": [
+      {
+        "path": "/student-today/items",
+        "name": "open_item",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/student-today/submit",
+        "name": "submit_answer",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/student-today/review",
+        "name": "review",
         "kind": "http",
         "methods": [
           "GET"

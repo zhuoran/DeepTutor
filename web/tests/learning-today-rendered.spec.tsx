@@ -41,6 +41,15 @@ describe('学习任务实际组件', () => {
     expect(screen.queryByText(/internal_assignment/)).not.toBeInTheDocument()
     expect(screen.getByText(/暂未按日期筛选/)).toBeInTheDocument()
   })
+  it('只对可作答工程任务显示开始按钮', async () => {
+    const display = body(0)
+    respond = async () => Response.json({
+      ...display,
+      tasks: [{ ...display.tasks[0], content_state: 'ready', can_answer: true }],
+    })
+    render(<TodayTasks />)
+    expect(await screen.findByRole('button', { name: '开始' })).toBeEnabled()
+  })
   it.each([
     [200, { state: 'empty', tasks: [] }, /暂无待完成任务/],
     [200, { state: 'unbound', tasks: [] }, /未绑定/],

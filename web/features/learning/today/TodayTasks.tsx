@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { flushSync } from "react-dom";
+import TaskPractice from "./TaskPractice";
 import { apiFetch } from "@/shared/api/client";
 import { scopedUrl } from "@/lib/workspace-scope";
 import { useActiveWorkspaceId } from "@/hooks/useActiveWorkspaceId";
@@ -17,6 +18,7 @@ export type TodayTask = {
   content_state: "pending_content" | "ready";
   content_state_code: string;
   release_ready: false;
+  can_answer?: boolean;
 };
 
 export type TodayBody = {
@@ -158,6 +160,24 @@ export default function TodayTasks() {
   }, [load, reset]);
   const state = display.scope === scopeKey ? display.state : { kind: "loading" } as const;
 
+  const recordAttempt = (ref: TodayTask["assignment_ref"], count: number) => {
+    setDisplay(previous => {
+      if (previous.scope !== scopeKey || previous.state.kind !== "ready") return previous;
+      const body = previous.state.body;
+      return {
+        ...previous,
+        state: {
+          kind: "ready",
+          body: { ...body, tasks: body.tasks?.map(task => (
+            task.assignment_ref.id === ref.id && task.assignment_ref.version === ref.version
+              ? { ...task, attempt_count: count, status: task.status === "issued" ? "in_progress" : task.status }
+              : task
+          )) },
+        },
+      };
+    });
+  };
+
   if (state.kind === "loading") return <p className="py-8 text-sm opacity-70">{t("Loading learning tasks...")}</p>;
   if (state.kind === "auth") return <p className="py-8 text-sm">{t("Your session has expired. Sign in again to view learning tasks.")}</p>;
   if (state.kind === "forbidden") return <p className="py-8 text-sm">{t("This account cannot view student tasks. Ask your coach to check your sign-in.")}</p>;
@@ -193,6 +213,13 @@ export default function TodayTasks() {
                 <span>{t("Content prepared (engineering verification only).")}</span>
               )}
             </div>
+            {(task.can_answer === true || task.attempt_count > 0) && (
+              <TaskPractice
+                task={task}
+                workspace={workspace}
+                onSubmitted={count => recordAttempt(task.assignment_ref, count)}
+              />
+            )}
           </li>
         ))}
       </ul>

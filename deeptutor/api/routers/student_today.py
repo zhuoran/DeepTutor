@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -33,6 +34,8 @@ class PrivateTaskRoute(APIRoute):
         async def private(request):
             try:
                 response = await original(request)
+            except RequestValidationError:
+                raise _err(422, "invalid_request", "请求格式无效。") from None
             except StarletteHTTPException as exc:
                 headers = dict(exc.headers or {})
                 vary = {v.strip() for k, value in headers.items() if k.lower() == "vary" for v in value.split(",") if v.strip()}
