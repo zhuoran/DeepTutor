@@ -23,7 +23,7 @@ beforeEach(() => {
     expect(init?.cache).toBe('no-store')
     expect(init?.credentials).toBe('include')
     if (url.pathname === '/api/auth/status') return Response.json(status(actor))
-    expect(url.pathname).toBe('/api/student-today/tasks')
+    expect(url.pathname).toMatch(/^\/api\/student-today\/(tasks|items|submit|review)$/)
     return respond(url, init)
   })
   vi.stubGlobal('fetch', fetcher)
@@ -49,6 +49,39 @@ describe('学习任务实际组件', () => {
     })
     render(<TodayTasks />)
     expect(await screen.findByRole('button', { name: '开始' })).toBeEnabled()
+  })
+  it('提交订正理由和自检，并从回看恢复为纯文本', async () => {
+    const notes = { correction_reason: '我重新检查了小数点的位置', self_check: '<b>我用估算核对了积</b>' }
+    let submitted = false
+    respond = async (url, init) => {
+      switch (url.pathname) {
+        case '/api/student-today/items':
+          return Response.json({ item: { id: 'item', version: 1, stem: '小数乘法' }, binding: { content_manifest_sha256: 'hash' }, answer_format: { max_length: 32 } })
+        case '/api/student-today/submit':
+          expect(JSON.parse(String(init?.body))).toMatchObject({ answer: '1.92', ...notes })
+          submitted = true
+          return Response.json({ result: 'correct', attempt_count: 1 })
+        case '/api/student-today/review':
+          return Response.json({ attempts: [{ attempt_id: 'one', answer: '1.92', result: 'correct', ...notes }] })
+        default: {
+          const display = body(submitted ? 1 : 0)
+          return Response.json({ ...display, tasks: [{ ...display.tasks[0], content_state: 'ready', can_answer: true }] })
+        }
+      }
+    }
+    const page = render(<TodayTasks />)
+    fireEvent.click(await screen.findByRole('button', { name: '开始' }))
+    fireEvent.change(await screen.findByLabelText('你的作答'), { target: { value: '1.92' } })
+    fireEvent.change(screen.getByLabelText('订正理由（选填）'), { target: { value: notes.correction_reason } })
+    fireEvent.change(screen.getByLabelText('自检（选填）'), { target: { value: notes.self_check } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '提交' })) })
+    expect(submitted).toBe(true)
+    page.unmount()
+    render(<TodayTasks />)
+    const review = await screen.findByRole('button', { name: '审阅' })
+    await act(async () => { fireEvent.click(review) })
+    expect(screen.getByText(notes.correction_reason)).toBeInTheDocument()
+    expect(screen.getByText(notes.self_check)).toBeInTheDocument()
   })
   it.each([
     [200, { state: 'empty', tasks: [] }, /暂无待完成任务/],

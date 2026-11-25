@@ -29,6 +29,8 @@ _ID = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 _RESPONSE_PREFIX = "resp_today_"
 _MAX_ANSWER_LENGTH = 32
+_MAX_NOTE_LENGTH = 500
+_NOTE_FIELDS = ("correction_reason", "self_check")
 
 
 class AssignmentRef(BaseModel):
@@ -42,11 +44,17 @@ class OpenRequest(BaseModel):
     assignment_ref: AssignmentRef
 
 
+def _note(value: str | None) -> str | None:
+    return (value or "").strip() or None
+
+
 class SubmitRequest(OpenRequest):
     item: AssignmentRef
     answer: str = Field(min_length=1, max_length=_MAX_ANSWER_LENGTH)
     attempt_id: str = Field(pattern=_ID)
     content_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    correction_reason: str | None = Field(default=None, max_length=_MAX_NOTE_LENGTH)
+    self_check: str | None = Field(default=None, max_length=_MAX_NOTE_LENGTH)
 
 
 def _student(payload) -> str:
@@ -175,12 +183,22 @@ def submit_answer(body: SubmitRequest, payload=Depends(require_auth)) -> dict:
                 "CREATE TABLE IF NOT EXISTS responses ("
                 "response_ref TEXT PRIMARY KEY, answer TEXT NOT NULL, manifest_sha TEXT NOT NULL)"
             )
+            # Additive columns: databases written before notes existed keep their rows and stay readable.
+            # Add only what is missing so repeat submissions on a migrated database do not fail.
+            present = {row[1] for row in db.execute("PRAGMA table_info(responses)")}
+            for column in _NOTE_FIELDS:
+                if column not in present:
+                    db.execute(f"ALTER TABLE responses ADD COLUMN {column} TEXT")
+            notes = {name: _note(getattr(body, name)) for name in _NOTE_FIELDS}
             prior = task["attempts"].get(body.attempt_id)
             if prior is not None:
                 original = prior["original"]
-                row = db.execute("SELECT answer, manifest_sha FROM responses WHERE response_ref=?",
-                                 (original["response_ref"],)).fetchone()
-                if row != (body.answer, content_sha) or original["item_ref"] != item_ref:
+                row = db.execute(
+                    "SELECT answer, manifest_sha, correction_reason, self_check FROM responses WHERE response_ref=?",
+                    (original["response_ref"],),
+                ).fetchone()
+                if (row != (body.answer, content_sha, *(notes[name] for name in _NOTE_FIELDS))
+                        or original["item_ref"] != item_ref):
                     raise _err(409, "attempt_conflict", "同一提交编号已有不同内容。")
                 return _submission_result(body.attempt_id, original, True, len(task["attempts"]))
 
@@ -195,8 +213,13 @@ def submit_answer(body: SubmitRequest, payload=Depends(require_auth)) -> dict:
                 "response_ref": _RESPONSE_PREFIX + uuid4().hex,
             }
             _record(db, tasks, student, ref, now, "attempt_recorded", original)
-            db.execute("INSERT INTO responses(response_ref, answer, manifest_sha) VALUES (?, ?, ?)",
-                       (original["response_ref"], body.answer, content_sha))
+            # Same transaction as the attempt event above: a note never lands without its answer, or vice versa.
+            db.execute(
+                "INSERT INTO responses(response_ref, answer, manifest_sha, correction_reason, self_check)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (original["response_ref"], body.answer, content_sha,
+                 notes["correction_reason"], notes["self_check"]),
+            )
             return _submission_result(body.attempt_id, original, False, len(task["attempts"]))
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "作答未能保存，请重试。") from None
@@ -214,17 +237,28 @@ def review(
             tasks, _ = ledger_core.replay(db)
             task = _task(tasks, student, ref)
             attempts = []
+            # Review is read-only. Only select note columns already present in the database.
+            present = {column[1] for column in db.execute("PRAGMA table_info(responses)")}
+            selected = [name for name in _NOTE_FIELDS if name in present]
+            columns = ", ".join(["answer", *selected])
             for attempt_id, attempt in task["attempts"].items():
                 original = attempt["original"]
                 response_ref = original["response_ref"]
                 answer = None
+                notes = {}
                 if response_ref.startswith(_RESPONSE_PREFIX):
-                    row = db.execute("SELECT answer FROM responses WHERE response_ref=?", (response_ref,)).fetchone()
+                    row = db.execute(
+                        f"SELECT {columns} FROM responses WHERE response_ref=?",
+                        (response_ref,),
+                    ).fetchone()
                     ledger_core.require(row is not None, "missing_response")
                     answer = row[0]
+                    notes = dict(zip(selected, row[1:], strict=True))
                 attempts.append({
                     "attempt_id": attempt_id, "answer": answer, "result": original["result"],
                     "item_ref": original["item_ref"], "at": original["ended_at"],
+                    "correction_reason": notes.get("correction_reason"),
+                    "self_check": notes.get("self_check"),
                 })
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "作答记录暂不可用。") from None

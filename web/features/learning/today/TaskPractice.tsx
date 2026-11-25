@@ -11,9 +11,17 @@ type Opened = {
   binding: { content_manifest_sha256: string };
   answer_format: { max_length: number };
 };
-type Attempt = { attempt_id: string; answer: string | null; result: string };
+type Attempt = {
+  attempt_id: string;
+  answer: string | null;
+  result: string;
+  correction_reason?: string | null;
+  self_check?: string | null;
+};
 
 const BUTTON = "rounded border px-3 py-1 disabled:opacity-50";
+const NOTE = "w-full rounded border bg-transparent px-2 py-1";
+const MAX_NOTE_LENGTH = 500;
 
 export default function TaskPractice({ task, workspace, onSubmitted }: {
   task: TodayTask;
@@ -24,11 +32,13 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
   const [opened, setOpened] = useState<Opened | null>(null);
   const [history, setHistory] = useState<Attempt[] | null>(null);
   const [answer, setAnswer] = useState("");
+  const [correctionReason, setCorrectionReason] = useState("");
+  const [selfCheck, setSelfCheck] = useState("");
   const [result, setResult] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const pending = useRef<AbortController | null>(null);
-  const submission = useRef<{ answer: string; id: string } | null>(null);
+  const submission = useRef<{ payload: string; id: string } | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
 
   const request = async <T,>(path: string, accept: (body: T) => void, body?: object) => {
@@ -63,6 +73,8 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
     setOpened(data);
     setHistory(null);
     setAnswer("");
+    setCorrectionReason("");
+    setSelfCheck("");
     setResult(null);
   }, { assignment_ref: task.assignment_ref });
 
@@ -80,7 +92,9 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
 
   const submit = () => {
     if (!opened || !answer.trim() || pending.current) return;
-    if (submission.current?.answer !== answer) submission.current = { answer, id: crypto.randomUUID() };
+    const response = { answer, correction_reason: correctionReason.trim() || null, self_check: selfCheck.trim() || null };
+    const payload = JSON.stringify(response);
+    if (submission.current?.payload !== payload) submission.current = { payload, id: crypto.randomUUID() };
     const { id, version } = opened.item;
     return request<{ result: string; attempt_count: number }>("/api/student-today/submit", data => {
       setResult(data.result);
@@ -90,7 +104,7 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
       item: { id, version },
       content_manifest_sha256: opened.binding.content_manifest_sha256,
       attempt_id: submission.current.id,
-      answer,
+      ...response,
     });
   };
 
@@ -128,6 +142,16 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
               onChange={event => setAnswer(event.target.value)}
             />
           </label>
+          <label className="block">
+            {t("Correction reason (optional)")}
+            <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={correctionReason}
+              disabled={busy || result !== null} onChange={event => setCorrectionReason(event.target.value)} />
+          </label>
+          <label className="block">
+            {t("Self-check (optional)")}
+            <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={selfCheck}
+              disabled={busy || result !== null} onChange={event => setSelfCheck(event.target.value)} />
+          </label>
           <button type="submit" className={BUTTON} disabled={busy || result !== null || !answer.trim()}>
             {t("Submit")}
           </button>
@@ -139,6 +163,8 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
           {history.map(attempt => (
             <li key={attempt.attempt_id}>
               {t("Your answer")}: {attempt.answer ?? t("Unknown")} · {outcome(attempt.result)}
+              {attempt.correction_reason && <p>{t("Correction reason")}: <span className="whitespace-pre-wrap break-words">{attempt.correction_reason}</span></p>}
+              {attempt.self_check && <p>{t("Self-check")}: <span className="whitespace-pre-wrap break-words">{attempt.self_check}</span></p>}
             </li>
           ))}
         </ul>
