@@ -6683,5 +6683,21 @@
   "Awaiting check": "Awaiting check",
   "Needs support": "Needs support",
   "Paused (cannot start yet)": "Paused (cannot start yet)",
-  "Status pending": "Status pending"
+  "Status pending": "Status pending",
+  "School original answer (simulation)": "School original answer (simulation)",
+  "Simulated permission environment (engineering verification only). Current learner: {{name}}": "Simulated permission environment (engineering verification only). Current learner: {{name}}",
+  "Loading simulated tasks…": "Loading simulated tasks…",
+  "This learner is not linked to a simulated student.": "This learner is not linked to a simulated student.",
+  "No draft or confirmed tasks for this learner.": "No draft or confirmed tasks for this learner.",
+  "Simulated task": "Simulated task",
+  "Draft": "Draft",
+  "School question stem": "School question stem",
+  "Original answer": "Original answer",
+  "Grading note (optional)": "Grading note (optional)",
+  "Confirming and issuing…": "Confirming and issuing…",
+  "Confirm and issue draft": "Confirm and issue draft",
+  "Original answer confirmed and draft task issued.": "Original answer confirmed and draft task issued.",
+  "Confirmed original answer": "Confirmed original answer",
+  "Loading confirmed answer…": "Loading confirmed answer…",
+  "No confirmed original answer found for this task.": "No confirmed original answer found for this task."
 }

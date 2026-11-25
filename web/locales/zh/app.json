@@ -6683,5 +6683,21 @@
   "Awaiting check": "待检查",
   "Needs support": "需要帮助",
   "Paused (cannot start yet)": "已暂停（暂不可开始）",
-  "Status pending": "状态待确认"
+  "Status pending": "状态待确认",
+  "School original answer (simulation)": "校内原答录入（模拟权限）",
+  "Simulated permission environment (engineering verification only). Current learner: {{name}}": "当前处于模拟权限环境（仅工程验证）。当前学生：{{name}}",
+  "Loading simulated tasks…": "正在加载模拟任务…",
+  "This learner is not linked to a simulated student.": "该学生暂未绑定模拟学生身份。",
+  "No draft or confirmed tasks for this learner.": "该学生暂无草稿或已确认原答的任务。",
+  "Simulated task": "模拟任务",
+  "Draft": "草稿",
+  "School question stem": "校内题面",
+  "Original answer": "校内原答",
+  "Grading note (optional)": "批阅说明（可选）",
+  "Confirming and issuing…": "正在确认并下发…",
+  "Confirm and issue draft": "确认原答并下发草稿",
+  "Original answer confirmed and draft task issued.": "已确认校内原答并完成草稿下发。",
+  "Confirmed original answer": "已确认的校内原答",
+  "Loading confirmed answer…": "正在加载已确认原答…",
+  "No confirmed original answer found for this task.": "该任务暂无已确认的校内原答记录。"
 }

@@ -92,12 +92,77 @@ export interface GuardianExtension {
   version: string;
 }
 
+export interface CoachRef {
+  id: string;
+  version: number;
+}
+
+export interface CoachTaskItem {
+  display_index: number;
+  student_ref: CoachRef;
+  assignment_ref: CoachRef;
+  objective_ref: CoachRef;
+  status: string;
+  has_coach_answer: boolean;
+}
+
+export interface CoachTasksResponse {
+  state: "ready" | "empty" | "unbound";
+  learner_user_id: string;
+  student_ref: CoachRef | null;
+  tasks: CoachTaskItem[];
+  engineering_simulation: boolean;
+}
+
+export interface RecordCoachAnswerPayload {
+  student_ref: CoachRef;
+  assignment_ref: CoachRef;
+  objective_ref: CoachRef;
+  stem: string;
+  answer: string;
+  grading_note: string;
+}
+
+export interface RecordCoachAnswerResult {
+  answer_ref: string;
+  answer_sha256: string;
+  confirmed: boolean;
+  duplicate: boolean;
+  engineering_simulation: boolean;
+}
+
+export interface CoachAnswerEntry {
+  answer_ref: string;
+  answer_sha256: string;
+  objective_ref: CoachRef;
+  assignment_ref: CoachRef;
+  stem: string;
+  answer: string;
+  grading_note: string;
+  created_at: string;
+}
+
+export interface CoachAnswersReviewResponse {
+  assignment_ref: CoachRef;
+  answers: CoachAnswerEntry[];
+  engineering_simulation: boolean;
+}
+
 function extractDetail(value: unknown): string | null {
   if (typeof value !== "object" || value === null || !("detail" in value)) {
     return null;
   }
   const detail = (value as { detail: unknown }).detail;
-  return typeof detail === "string" ? detail : null;
+  if (typeof detail === "string") return detail;
+  if (
+    typeof detail === "object" &&
+    detail !== null &&
+    "message" in detail &&
+    typeof (detail as { message: unknown }).message === "string"
+  ) {
+    return (detail as { message: string }).message;
+  }
+  return null;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -228,4 +293,41 @@ export async function saveGuardianRestrictions(
     },
   );
   return data.restrictions;
+}
+
+export function getCoachTasks(
+  learnerId: string,
+  signal?: AbortSignal,
+): Promise<CoachTasksResponse> {
+  return request<CoachTasksResponse>(
+    `/api/student-today/coach/tasks?learner_user_id=${encodeURIComponent(learnerId)}`,
+    { signal },
+  );
+}
+
+export function recordCoachAnswer(
+  payload: RecordCoachAnswerPayload,
+  signal?: AbortSignal,
+): Promise<RecordCoachAnswerResult> {
+  return request<RecordCoachAnswerResult>("/api/student-today/coach/answers", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+}
+
+export function getCoachAnswers(
+  assignmentId: string,
+  assignmentVersion: number,
+  signal?: AbortSignal,
+): Promise<CoachAnswersReviewResponse> {
+  const params = new URLSearchParams({
+    assignment_id: assignmentId,
+    assignment_version: String(assignmentVersion),
+  });
+  return request<CoachAnswersReviewResponse>(
+    `/api/student-today/coach/answers?${params.toString()}`,
+    { signal },
+  );
 }

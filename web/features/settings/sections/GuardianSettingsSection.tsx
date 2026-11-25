@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { GuardianCoachAnswerForm } from "@/features/multi-user/components/GuardianCoachAnswerForm";
 import { GuardianReadingReport } from "@/features/multi-user/components/GuardianReadingReport";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import {
@@ -283,6 +284,17 @@ export default function GuardianSettingsPage() {
 
           {busy !== "loading" && can("view_reports") && report?.reading && report.learner.id === selectedRelationship.learner_user_id && (
             <GuardianReadingReport reading={report.reading} />
+          )}
+
+          {can("assign_materials") && (
+            <GuardianCoachAnswerForm
+              key={selectedRelationship.learner_user_id}
+              learnerUserId={selectedRelationship.learner_user_id}
+              learnerUsername={
+                report?.learner.username ??
+                selectedRelationship.learner_username
+              }
+            />
           )}
 
           {can("assign_materials") && (

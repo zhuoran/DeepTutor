@@ -127,6 +127,57 @@ def _issue_draft_task(db, tasks: dict, student: str, ref: dict, now: str, coach_
                (event["event_id"], ledger_core.canonical(event)))
 
 
+@router.get("/student-today/coach/tasks")
+def coach_tasks(
+    learner_user_id: str = Query(min_length=1, max_length=128),
+    payload=Depends(require_auth),
+) -> dict:
+    coach_id = _coach(payload)
+    if not guardian_can_access(coach_id, learner_user_id, "assign_materials"):
+        raise _err(403, "not_authorized", "当前教练未负责该学生。")
+    try:
+        binding = load_binding(binding_path_from_env())
+    except BindingConfigError:
+        raise _err(503, "binding_config_error", "绑定配置异常。") from None
+    student_id = binding.get(learner_user_id)
+    if student_id is None:
+        return {
+            "state": "unbound",
+            "learner_user_id": learner_user_id,
+            "student_ref": None,
+            "tasks": [],
+            "engineering_simulation": True,
+        }
+    try:
+        with ledger_core.connection(_db_path()) as db:
+            tasks, _ = ledger_core.replay(db)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "学习台账暂不可用。") from None
+    selected = []
+    for key, task in sorted(tasks.items()):
+        if key[0] != student_id:
+            continue
+        has_answer = task.get("coach_answer") is not None
+        if task["status"] != "draft" and not has_answer:
+            continue
+        definition = task.get("definition") or {}
+        selected.append({
+            "display_index": len(selected) + 1,
+            "student_ref": {"id": student_id, "version": 0},
+            "assignment_ref": dict(task["assignment_ref"]),
+            "objective_ref": dict(definition["objective_ref"]),
+            "status": task["status"],
+            "has_coach_answer": has_answer,
+        })
+    return {
+        "state": "ready" if selected else "empty",
+        "learner_user_id": learner_user_id,
+        "student_ref": {"id": student_id, "version": 0},
+        "tasks": selected,
+        "engineering_simulation": True,
+    }
+
+
 @router.post("/student-today/coach/answers")
 def record_answer(body: AnswerRecord, payload=Depends(require_auth)) -> dict:
     coach_id = _coach(payload)

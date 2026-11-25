@@ -257,3 +257,96 @@ def test_midway_failure_leaves_no_half_record(coach_case, env, monkeypatch):
     assert events == 1
     rr = _coach_review(c["client"], c["g1"])
     assert rr.json()["answers"] == []
+
+
+# ---------- 教练任务列表（Z16） ----------
+
+def test_coach_tasks_returns_only_target_learner_draft_and_confirmed(coach_case, env, mu_isolated_root):
+    c = coach_case
+    # B 的任务不应出现在 A 的列表中
+    ledger_core.append_event(
+        str(env["db"]),
+        _task_created("stu_B", "asg_coach_b", [{"id": "pep_g5u_p8_ex2", "version": 1}]),
+    )
+    # A 的第二条任务：直接下发但无 coach_answer，不应返回
+    no_ans = _task_created("stu_A", "asg_no_ans", [{"id": "pep_g5u_p8_ex2", "version": 1}])
+    ledger_core.append_event(str(env["db"]), no_ans)
+    tasks = ledger_core.read_tasks(str(env["db"]))
+    ledger_core.append_event(
+        str(env["db"]),
+        {
+            "schema_version": 1,
+            "event_id": "ev_issue_no_ans",
+            "student_id": "stu_A",
+            "assignment_ref": {"id": "asg_no_ans", "version": 1},
+            "at": "2026-11-25T10:00:00+00:00",
+            "actor": {"kind": "human", "id": c["g1_id"]},
+            "event_type": "state_changed",
+            "payload": {
+                "from_status": "draft",
+                "to_status": "issued",
+                "reason": "issued without coach answer",
+                "approved_task_digest": tasks[("stu_A", "asg_no_ans", 1)]["task_digest"],
+            },
+        },
+    )
+    # A 的第三条任务：有已确认原答，应返回
+    third = _task_created("stu_A", "asg_done", [{"id": "pep_g5u_p8_ex2", "version": 1}])
+    ledger_core.append_event(str(env["db"]), third)
+    assert _record(c["client"], c["g1"], ref="asg_done").status_code == 200
+
+    uid_a = _uid_of(mu_isolated_root, "learner-a")
+    r = c["client"].get(
+        "/api/student-today/coach/tasks",
+        params={"learner_user_id": uid_a},
+        headers=c["g1"],
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["state"] == "ready"
+    assert body["engineering_simulation"] is True
+    assert body["student_ref"] == {"id": "stu_A", "version": 0}
+    ids = [(t["assignment_ref"]["id"], t["status"], t["has_coach_answer"], t["display_index"]) for t in body["tasks"]]
+    assert ids == [
+        ("asg_coach", "draft", False, 1),
+        ("asg_done", "issued", True, 2),
+    ]
+    for item in body["tasks"]:
+        assert item["student_ref"] == {"id": "stu_A", "version": 0}
+        assert item["objective_ref"] == {"id": "obj_demo", "version": 1}
+
+
+def test_coach_tasks_permission_boundaries(coach_case, mu_isolated_root):
+    from deeptutor.multi_user.guardians import authorize_guardian
+
+    c = coach_case
+    uid_a = _uid_of(mu_isolated_root, "learner-a")
+    uid_b = _uid_of(mu_isolated_root, "learner-b")
+    # 仅 view_reports 无 assign_materials
+    authorize_guardian(c["g1_id"], uid_b, ["view_reports"])
+
+    assert c["client"].get("/api/student-today/coach/tasks", params={"learner_user_id": uid_a}).status_code == 401
+    assert c["client"].get("/api/student-today/coach/tasks", params={"learner_user_id": uid_a}, headers=c["g2"]).status_code == 403
+    assert c["client"].get("/api/student-today/coach/tasks", params={"learner_user_id": uid_a}, headers=c["a"]).status_code == 403
+    assert c["client"].get("/api/student-today/coach/tasks", params={"learner_user_id": uid_b}, headers=c["g1"]).status_code == 403
+
+
+def test_coach_tasks_unbound_learner(coach_case, mu_isolated_root):
+    from deeptutor.multi_user.guardians import authorize_guardian
+    from deeptutor.multi_user.identity import save_user
+
+    c = coach_case
+    save_user("learner-c", "fixture-unused-hash", preset="learner")
+    uid_c = _uid_of(mu_isolated_root, "learner-c")
+    authorize_guardian(c["g1_id"], uid_c, ["assign_materials"])
+
+    r = c["client"].get(
+        "/api/student-today/coach/tasks",
+        params={"learner_user_id": uid_c},
+        headers=c["g1"],
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["state"] == "unbound"
+    assert body["student_ref"] is None
+    assert body["tasks"] == []
