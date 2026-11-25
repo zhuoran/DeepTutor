@@ -107,6 +107,11 @@ def validate(event):
             require(identifier(payload["intervention_id"]) and (payload["attempt_id"] is None or identifier(payload["attempt_id"])), "invalid_reference")
             require(payload["kind"] in ("interface", "strategy", "subject") and all(text(payload[k]) for k in ("trigger", "content_ref", "next_action")), "invalid_intervention")
         require(timestamp(payload["started_at"]) <= timestamp(payload["ended_at"]) <= timestamp(event["at"]), "invalid_time_range")
+    elif kind == "coach_answer_recorded":
+        require(set(payload) == {"answer_ref", "answer_sha256", "objective_ref"}, "invalid_coach_answer")
+        require(identifier(payload["answer_ref"]) and reference(payload["objective_ref"]), "invalid_reference")
+        require(re.fullmatch(r"[0-9a-f]{64}", str(payload["answer_sha256"])), "invalid_digest")
+        require(actor["kind"] == "human", "coach_answer_actor")
     elif kind == "attempt_corrected":
         require(set(payload) == {"attempt_id", "result", "reason", "supersedes_event_id"}, "invalid_correction")
         require(actor["kind"] == "human" and identifier(payload["attempt_id"]) and payload["result"] in RESULTS and text(payload["reason"]), "invalid_correction")
@@ -173,6 +178,11 @@ def apply(tasks, event):
             require(iid not in task["interventions"], "duplicate_intervention")
             require(aid is None or aid in task["attempts"], "unknown_attempt")
             task["interventions"][iid] = payload
+    elif kind == "coach_answer_recorded":
+        require(task["status"] == "draft", "task_not_draft")
+        require("coach_answer" not in task, "duplicate_coach_answer")
+        require(payload["objective_ref"] == task["definition"]["objective_ref"], "objective_mismatch")
+        task["coach_answer"] = payload
     elif kind == "attempt_corrected":
         require(payload["attempt_id"] in task["attempts"], "unknown_attempt")
         attempt = task["attempts"][payload["attempt_id"]]
