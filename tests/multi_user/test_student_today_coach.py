@@ -329,6 +329,31 @@ def test_coach_tasks_permission_boundaries(coach_case, mu_isolated_root):
     assert c["client"].get("/api/student-today/coach/tasks", params={"learner_user_id": uid_a}, headers=c["g2"]).status_code == 403
     assert c["client"].get("/api/student-today/coach/tasks", params={"learner_user_id": uid_a}, headers=c["a"]).status_code == 403
     assert c["client"].get("/api/student-today/coach/tasks", params={"learner_user_id": uid_b}, headers=c["g1"]).status_code == 403
+    response = c["client"].get(
+        "/api/student-today/coach/tasks",
+        params={"learner_user_id": c["g1_id"]},
+        headers=c["g1"],
+    )
+    assert response.status_code == 403
+
+
+def test_coach_tasks_empty_for_bound_learner_without_tasks(coach_case, mu_isolated_root):
+    from deeptutor.multi_user.guardians import authorize_guardian
+
+    c = coach_case
+    uid_b = _uid_of(mu_isolated_root, "learner-b")
+    authorize_guardian(c["g1_id"], uid_b, ["assign_materials"])
+
+    r = c["client"].get(
+        "/api/student-today/coach/tasks",
+        params={"learner_user_id": uid_b},
+        headers=c["g1"],
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["state"] == "empty"
+    assert body["student_ref"] == {"id": "stu_B", "version": 0}
+    assert body["tasks"] == []
 
 
 def test_coach_tasks_unbound_learner(coach_case, mu_isolated_root):
