@@ -10,6 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import GuardianSettingsPage from "@/features/settings/sections/GuardianSettingsSection";
 import {
   getCoachAnswers,
+  getCoachEvidence,
   getCoachTasks,
   getGuardianMaterials,
   listGuardianRelationships,
@@ -28,6 +29,7 @@ vi.mock("@/lib/guardian-api", () => ({
   getCoachTasks: vi.fn(),
   recordCoachAnswer: vi.fn(),
   getCoachAnswers: vi.fn(),
+  getCoachEvidence: vi.fn(),
 }));
 
 vi.mock("@/features/settings/store/useStagedSettings", () => ({
@@ -44,6 +46,16 @@ afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getGuardianMaterials).mockResolvedValue([]);
+  // Z19：证据默认空负载，未显式 mock 的用例中组件内调用链也不会崩
+  vi.mocked(getCoachEvidence).mockResolvedValue({
+    learner_user_id: "A",
+    student_ref: { id: "stu_A", version: 0 },
+    objective_ref: { id: "obj_1", version: 1 },
+    tasks: [],
+    independent_mastery_pending: true,
+    next_step: "核对算理与自检，再安排独立复测。",
+    engineering_simulation: true,
+  });
 });
 
 it("only shows coach answer form when relationship has assign_materials", async () => {
@@ -343,5 +355,147 @@ it("shows the learner's saved hint text, level, time, and the pending note", asy
   expect(screen.getByText(/Used at: 2026-11-26T10:00:00Z/)).toBeTruthy();
   expect(
     screen.getByText(/Independent mastery pending: this task is not yet verified as mastered independently./),
+  ).toBeTruthy();
+});
+
+it("renders cross-session evidence across tasks with per-task attribution and next step", async () => {
+  vi.mocked(listGuardianRelationships).mockResolvedValue([
+    {
+      id: "rel-a",
+      guardian_user_id: "g1",
+      guardian_username: "Coach",
+      learner_user_id: "A",
+      learner_username: "Learner A",
+      permissions: ["assign_materials"],
+    },
+  ]);
+
+  vi.mocked(getCoachTasks).mockResolvedValue({
+    state: "ready",
+    learner_user_id: "A",
+    student_ref: { id: "stu_A", version: 0 },
+    tasks: [
+      {
+        display_index: 1,
+        student_ref: { id: "stu_A", version: 0 },
+        assignment_ref: { id: "asg_1", version: 1 },
+        objective_ref: { id: "obj_1", version: 1 },
+        status: "issued",
+        has_coach_answer: true,
+      },
+    ],
+    engineering_simulation: true,
+  });
+
+  vi.mocked(getCoachAnswers).mockResolvedValue({
+    assignment_ref: { id: "asg_1", version: 1 },
+    answers: [],
+    hints: [],
+    independent_mastery_pending: true,
+    engineering_simulation: true,
+  });
+
+  vi.mocked(getCoachEvidence).mockResolvedValue({
+    learner_user_id: "A",
+    student_ref: { id: "stu_A", version: 0 },
+    objective_ref: { id: "obj_1", version: 1 },
+    tasks: [
+      {
+        assignment_ref: { id: "asg_1", version: 1 },
+        status: "issued",
+        created_at: "2026-11-21T10:00:00Z",
+        school_answers: [],
+        attempts: [
+          {
+            attempt_id: "att_1",
+            answer: "1.23",
+            result: "incorrect",
+            item_ref: { id: "pep_g5u_p8_ex2", version: 1 },
+            at: "2026-11-26T09:00:00Z",
+            correction_reason: null,
+            self_check: null,
+          },
+          {
+            attempt_id: "att_2",
+            answer: "43.2",
+            result: "correct",
+            item_ref: { id: "pep_g5u_p8_ex2", version: 1 },
+            at: "2026-11-26T09:05:00Z",
+            correction_reason: "misplaced decimal point",
+            self_check: "verified magnitude by estimating",
+          },
+        ],
+        hints: [
+          {
+            intervention_id: "hint_today_1",
+            item_ref: { id: "pep_g5u_p8_ex2", version: 1 },
+            content_manifest_sha256: "a".repeat(64),
+            hint_version: 1,
+            level: 1,
+            text: "Estimate first, then multiply as integers.",
+            trigger: "student_requested_hint_v1",
+            at: "2026-11-26T09:02:00Z",
+          },
+        ],
+      },
+      {
+        assignment_ref: { id: "asg_2", version: 1 },
+        status: "in_progress",
+        created_at: "2026-11-22T10:00:00Z",
+        school_answers: [
+          {
+            answer_ref: "coachans_1",
+            answer_sha256: "a".repeat(64),
+            objective_ref: { id: "obj_1", version: 1 },
+            assignment_ref: { id: "asg_2", version: 1 },
+            stem: "0.72 x 60 = ?",
+            answer: "43.2",
+            grading_note: "",
+            created_at: "2026-11-22T09:00:00Z",
+          },
+        ],
+        attempts: [],
+        hints: [],
+      },
+    ],
+    independent_mastery_pending: true,
+    next_step: "核对算理与自检，再安排独立复测。",
+    engineering_simulation: true,
+  });
+
+  render(<GuardianSettingsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: /Learner A/ }));
+
+  await screen.findByText("Cross-session learning evidence (same objective)");
+  await waitFor(() => {
+    expect(getCoachEvidence).toHaveBeenCalledWith(
+      "A",
+      "asg_1",
+      1,
+      expect.any(AbortSignal),
+    );
+  });
+  // Z19：页面显式传当前学生，同 assignment_ref 只锚定该学生的任务
+  await waitFor(() => {
+    expect(getCoachAnswers).toHaveBeenCalledWith(
+      "asg_1",
+      1,
+      expect.objectContaining({ studentRefId: "stu_A" }),
+    );
+  });
+
+  expect(
+    screen.getByText(/Next step: 核对算理与自检，再安排独立复测。/),
+  ).toBeTruthy();
+  expect(screen.getByText(/Task asg_1 · created 2026-11-21T10:00:00Z/)).toBeTruthy();
+  expect(screen.getByText(/Task asg_2 · created 2026-11-22T10:00:00Z/)).toBeTruthy();
+  // 首次作答/订正/自检/提示按来源与归属任务展示
+  expect(screen.getByText(/^1\.23$/)).toBeTruthy();
+  expect(screen.getByText(/Correction reason: misplaced decimal point/)).toBeTruthy();
+  expect(screen.getByText(/Self-check: verified magnitude by estimating/)).toBeTruthy();
+  expect(screen.getByText(/Estimate first, then multiply as integers/)).toBeTruthy();
+  // 校内原答归属第二笔任务，带发生时间
+  expect(
+    screen.getByText(/43\.2 \(Used at: 2026-11-22T09:00:00Z\)/),
   ).toBeTruthy();
 });

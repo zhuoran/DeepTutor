@@ -24,8 +24,11 @@ from deeptutor.student_today import ledger_core
 from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
 from deeptutor.student_today.service import (
     HINT_ID_PREFIX,
+    NOTE_FIELDS,
     RegistryConfigError,
+    RESPONSE_PREFIX,
     load_registry,
+    project_attempts,
     project_hints,
     resolve_content_snapshot,
 )
@@ -34,10 +37,11 @@ router = APIRouter(route_class=PrivateTaskRoute)
 _ACTIVE = {"issued", "in_progress", "awaiting_check", "needs_support"}
 _ID = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
-_RESPONSE_PREFIX = "resp_today_"
+# Z19：responses 表契约单一事实源在 service；本文件保留私有别名供既有用点（提交/幂等比对）。
+_RESPONSE_PREFIX = RESPONSE_PREFIX
 _MAX_ANSWER_LENGTH = 32
 _MAX_NOTE_LENGTH = 500
-_NOTE_FIELDS = ("correction_reason", "self_check")
+_NOTE_FIELDS = NOTE_FIELDS
 
 # Z17 固定 v1 工程数值策略提示：仅此一版，不含答案或数值。
 # 版本变更须新增 hint_version 并改投影；真实教学提示接入另批验收。
@@ -339,30 +343,8 @@ def review(
         with ledger_core.connection(_db_path()) as db:
             tasks, _ = ledger_core.replay(db)
             task = _task(tasks, student, ref)
-            attempts = []
-            # Review is read-only. Only select note columns already present in the database.
-            present = {column[1] for column in db.execute("PRAGMA table_info(responses)")}
-            selected = [name for name in _NOTE_FIELDS if name in present]
-            columns = ", ".join(["answer", *selected])
-            for attempt_id, attempt in task["attempts"].items():
-                original = attempt["original"]
-                response_ref = original["response_ref"]
-                answer = None
-                notes = {}
-                if response_ref.startswith(_RESPONSE_PREFIX):
-                    row = db.execute(
-                        f"SELECT {columns} FROM responses WHERE response_ref=?",
-                        (response_ref,),
-                    ).fetchone()
-                    ledger_core.require(row is not None, "missing_response")
-                    answer = row[0]
-                    notes = dict(zip(selected, row[1:], strict=True))
-                attempts.append({
-                    "attempt_id": attempt_id, "answer": answer, "result": original["result"],
-                    "item_ref": original["item_ref"], "at": original["ended_at"],
-                    "correction_reason": notes.get("correction_reason"),
-                    "self_check": notes.get("self_check"),
-                })
+            # Z19：作答投影下沉 service（与教练跨会话证据共用）；回看只读，不写任何记录。
+            attempts = project_attempts(db, task)
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "作答记录暂不可用。") from None
     return {

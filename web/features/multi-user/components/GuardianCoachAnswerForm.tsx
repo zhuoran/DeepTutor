@@ -5,9 +5,11 @@ import { useTranslation } from "react-i18next";
 
 import {
   getCoachAnswers,
+  getCoachEvidence,
   getCoachTasks,
   recordCoachAnswer,
   type CoachAnswerEntry,
+  type CoachEvidenceResponse,
   type CoachHintEntry,
   type CoachTaskItem,
   type RecordCoachAnswerResult,
@@ -30,6 +32,7 @@ export function GuardianCoachAnswerForm({
   const requestGen = useRef(0);
   const submitAbort = useRef<AbortController | null>(null);
   const reviewAbort = useRef<AbortController | null>(null);
+  const evidenceAbort = useRef<AbortController | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [tasksState, setTasksState] = useState<"ready" | "empty" | "unbound">(
@@ -47,6 +50,9 @@ export function GuardianCoachAnswerForm({
   const [reviewAnswers, setReviewAnswers] = useState<CoachAnswerEntry[]>([]);
   const [reviewHints, setReviewHints] = useState<CoachHintEntry[]>([]);
   const [independentPending, setIndependentPending] = useState(false);
+  const [evidence, setEvidence] = useState<CoachEvidenceResponse | null>(null);
+  const [loadingEvidence, setLoadingEvidence] = useState(false);
+  const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -55,6 +61,7 @@ export function GuardianCoachAnswerForm({
 
     submitAbort.current?.abort();
     reviewAbort.current?.abort();
+    evidenceAbort.current?.abort();
     setLoading(true);
     setTasksState("empty");
     setTasks([]);
@@ -68,6 +75,9 @@ export function GuardianCoachAnswerForm({
     setReviewAnswers([]);
     setReviewHints([]);
     setIndependentPending(false);
+    setEvidence(null);
+    setLoadingEvidence(false);
+    setEvidenceError(null);
     setError(null);
 
     void getCoachTasks(learnerUserId, controller.signal)
@@ -94,6 +104,7 @@ export function GuardianCoachAnswerForm({
       controller.abort();
       submitAbort.current?.abort();
       reviewAbort.current?.abort();
+      evidenceAbort.current?.abort();
     };
   }, [learnerUserId]);
 
@@ -102,11 +113,15 @@ export function GuardianCoachAnswerForm({
 
   useEffect(() => {
     reviewAbort.current?.abort();
+    evidenceAbort.current?.abort();
     setReviewAnswers([]);
     setReviewHints([]);
     setIndependentPending(false);
+    setEvidence(null);
+    setEvidenceError(null);
     if (!selectedTask || selectedTask.status === "draft") {
       setLoadingReview(false);
+      setLoadingEvidence(false);
       return;
     }
 
@@ -118,7 +133,8 @@ export function GuardianCoachAnswerForm({
     void getCoachAnswers(
       selectedTask.assignment_ref.id,
       selectedTask.assignment_ref.version,
-      controller.signal,
+      // Z19：页面显式传当前学生，同 assignment_ref 只锚定该学生的任务。
+      { studentRefId: selectedTask.student_ref.id, signal: controller.signal },
     )
       .then((res) => {
         if (gen !== requestGen.current || controller.signal.aborted) return;
@@ -134,10 +150,33 @@ export function GuardianCoachAnswerForm({
         if (gen === requestGen.current && !controller.signal.aborted) setLoadingReview(false);
       });
 
+    // Z19 跨会话证据：所选学生+任务锚定同版本 objective_ref，跨该学生多任务只读回查。
+    const evidenceController = new AbortController();
+    evidenceAbort.current = evidenceController;
+    setLoadingEvidence(true);
+    void getCoachEvidence(
+      learnerUserId,
+      selectedTask.assignment_ref.id,
+      selectedTask.assignment_ref.version,
+      evidenceController.signal,
+    )
+      .then((res) => {
+        if (gen !== requestGen.current || evidenceController.signal.aborted) return;
+        setEvidence(res);
+      })
+      .catch((reason: unknown) => {
+        if (gen !== requestGen.current || evidenceController.signal.aborted) return;
+        setEvidenceError((reason as Error).message);
+      })
+      .finally(() => {
+        if (gen === requestGen.current && !evidenceController.signal.aborted) setLoadingEvidence(false);
+      });
+
     return () => {
       controller.abort();
+      evidenceController.abort();
     };
-  }, [selectedTask]);
+  }, [selectedTask, learnerUserId]);
 
   const handleTaskChange = (nextKey: string) => {
     setSelectedKey(nextKey);
@@ -148,6 +187,9 @@ export function GuardianCoachAnswerForm({
     setReviewAnswers([]);
     setReviewHints([]);
     setIndependentPending(false);
+    setEvidence(null);
+    setLoadingEvidence(false);
+    setEvidenceError(null);
     setError(null);
   };
 
@@ -382,6 +424,133 @@ export function GuardianCoachAnswerForm({
                   </div>
                 ))
               )}
+            </div>
+          )}
+
+          {selectedTask && selectedTask.status !== "draft" && (
+            <div className="space-y-2 rounded-md border border-[var(--border)] p-3 text-xs">
+              <div className="font-medium">
+                {t("Cross-session learning evidence (same objective)")}
+              </div>
+              {loadingEvidence ? (
+                <p className="text-[var(--muted-foreground)]">
+                  {t("Loading cross-session evidence…")}
+                </p>
+              ) : evidenceError ? (
+                <p className="text-[var(--muted-foreground)]">
+                  {t("Cross-session evidence is unavailable right now.")}
+                </p>
+              ) : evidence ? (
+                <div className="space-y-2">
+                  <p className="text-[var(--muted-foreground)]">
+                    {t("Objective: {{id}} (v{{version}})", {
+                      id: evidence.objective_ref.id,
+                      version: evidence.objective_ref.version,
+                    })}
+                    {" · "}
+                    {t("Tasks with the same objective: {{count}}", {
+                      count: evidence.tasks.length,
+                    })}
+                  </p>
+                  {/* 独立掌握待验横幅在上方回看区按任务展示；跨会话区只给固定下一步指引。 */}
+                  <p className="font-medium">
+                    {t("Next step: {{step}}", { step: evidence.next_step })}
+                  </p>
+                  {evidence.tasks.map((task) => (
+                    <div
+                      key={`${task.assignment_ref.id}@${task.assignment_ref.version}`}
+                      className="space-y-1 rounded-md border border-[var(--border)] p-2"
+                    >
+                      <div className="font-medium">
+                        {t("Task {{id}} · created {{time}}", {
+                          id: task.assignment_ref.id,
+                          time: task.created_at,
+                        })}
+                      </div>
+                      <div>
+                        <span className="text-[var(--muted-foreground)]">
+                          {t("School original answer")}:{" "}
+                        </span>
+                        {task.school_answers.length === 0 ? (
+                          <span className="text-[var(--muted-foreground)]">
+                            {t("No confirmed original answer found for this task.")}
+                          </span>
+                        ) : (
+                          task.school_answers.map((entry) => (
+                            <span key={entry.answer_ref}>
+                              {entry.answer} ({t("Used at")}: {entry.created_at})
+                            </span>
+                          ))
+                        )}
+                      </div>
+                      <div className="space-y-0.5">
+                        <span className="text-[var(--muted-foreground)]">
+                          {t("In-app attempts")}:
+                        </span>
+                        {task.attempts.length === 0 ? (
+                          <span className="text-[var(--muted-foreground)]">
+                            {" "}
+                            {t("No attempts recorded for this task.")}
+                          </span>
+                        ) : (
+                          task.attempts.map((entry) => (
+                            <div key={entry.attempt_id}>
+                              <span>
+                                {entry.answer ??
+                                  t("Answer not preserved (older record)")}
+                              </span>
+                              <span className="text-[var(--muted-foreground)]">
+                                {" · "}
+                                {t("Result: {{result}}", { result: entry.result })}
+                                {" · "}
+                                {t("Used at")}: {entry.at}
+                              </span>
+                              {entry.correction_reason && (
+                                <div className="text-[var(--muted-foreground)]">
+                                  {t("Correction reason: {{text}}", {
+                                    text: entry.correction_reason,
+                                  })}
+                                </div>
+                              )}
+                              {entry.self_check && (
+                                <div className="text-[var(--muted-foreground)]">
+                                  {t("Self-check: {{text}}", {
+                                    text: entry.self_check,
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                      <div className="space-y-0.5">
+                        <span className="text-[var(--muted-foreground)]">
+                          {t("Hints used by the learner")}:
+                        </span>
+                        {task.hints.length === 0 ? (
+                          <span className="text-[var(--muted-foreground)]">
+                            {" "}
+                            {t("No hints recorded for this task.")}
+                          </span>
+                        ) : (
+                          task.hints.map((hint) => (
+                            <div key={hint.intervention_id}>
+                              <span>
+                                {t("Hint (level {{level}})", { level: hint.level })}:{" "}
+                                {hint.text}
+                              </span>
+                              <span className="text-[var(--muted-foreground)]">
+                                {" · "}
+                                {t("Used at")}: {hint.at}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </div>
           )}
         </div>

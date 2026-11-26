@@ -56,6 +56,44 @@ def project_hints(task: dict) -> list[dict]:
     return hints
 
 
+# Z19：responses 表存储契约（写入方=student_today_items.submit_answer）。
+# 前缀与订正/自检列清单属存储格式（never break userspace）：单一事实源在此，路由层引用。
+RESPONSE_PREFIX = "resp_today_"
+NOTE_FIELDS = ("correction_reason", "self_check")
+
+
+def project_attempts(db, task: dict) -> list[dict]:
+    """从台账任务投影作答史（学生/教练回看共用；只读派生，无第二存储）。
+
+    旧行兼容：responses 缺列时只 SELECT 存在列；response_ref 无 resp_today_
+    前缀（旧记录）时 answer=None；行缺失视为台账不自洽（missing_response）。
+    """
+    present = {column[1] for column in db.execute("PRAGMA table_info(responses)")}
+    selected = [name for name in NOTE_FIELDS if name in present]
+    columns = ", ".join(["answer", *selected])
+    attempts = []
+    for attempt_id, attempt in task["attempts"].items():
+        original = attempt["original"]
+        response_ref = original["response_ref"]
+        answer = None
+        notes = {}
+        if response_ref.startswith(RESPONSE_PREFIX):
+            row = db.execute(
+                f"SELECT {columns} FROM responses WHERE response_ref=?",
+                (response_ref,),
+            ).fetchone()
+            ledger_core.require(row is not None, "missing_response")
+            answer = row[0]
+            notes = dict(zip(selected, row[1:], strict=True))
+        attempts.append({
+            "attempt_id": attempt_id, "answer": answer, "result": original["result"],
+            "item_ref": original["item_ref"], "at": original["ended_at"],
+            "correction_reason": notes.get("correction_reason"),
+            "self_check": notes.get("self_check"),
+        })
+    return attempts
+
+
 _VISIBLE_STATUSES = ("issued", "in_progress", "awaiting_check", "needs_support", "paused")
 
 _NO_STORE_HEADERS = {

@@ -161,6 +161,35 @@ export interface CoachAnswersReviewResponse {
   engineering_simulation: boolean;
 }
 
+export interface CoachAttemptEntry {
+  attempt_id: string;
+  answer: string | null;
+  result: string;
+  item_ref: CoachRef;
+  at: string;
+  correction_reason: string | null;
+  self_check: string | null;
+}
+
+export interface CoachEvidenceTask {
+  assignment_ref: CoachRef;
+  status: string;
+  created_at: string;
+  school_answers: CoachAnswerEntry[];
+  attempts: CoachAttemptEntry[];
+  hints: CoachHintEntry[];
+}
+
+export interface CoachEvidenceResponse {
+  learner_user_id: string;
+  student_ref: CoachRef;
+  objective_ref: CoachRef;
+  tasks: CoachEvidenceTask[];
+  independent_mastery_pending: boolean;
+  next_step: string;
+  engineering_simulation: boolean;
+}
+
 function extractDetail(value: unknown): string | null {
   if (typeof value !== "object" || value === null || !("detail" in value)) {
     return null;
@@ -333,14 +362,35 @@ export function recordCoachAnswer(
 export function getCoachAnswers(
   assignmentId: string,
   assignmentVersion: number,
-  signal?: AbortSignal,
+  // Z19：页面显式传当前学生，避免同 assignment_ref 跨学生碰撞；老调用不传学生仍兼容。
+  opts: { studentRefId?: string; signal?: AbortSignal } = {},
 ): Promise<CoachAnswersReviewResponse> {
   const params = new URLSearchParams({
     assignment_id: assignmentId,
     assignment_version: String(assignmentVersion),
   });
+  if (opts.studentRefId) {
+    params.set("student_ref_id", opts.studentRefId);
+  }
   return request<CoachAnswersReviewResponse>(
     `/api/student-today/coach/answers?${params.toString()}`,
+    { signal: opts.signal },
+  );
+}
+
+export function getCoachEvidence(
+  learnerUserId: string,
+  assignmentId: string,
+  assignmentVersion: number,
+  signal?: AbortSignal,
+): Promise<CoachEvidenceResponse> {
+  const params = new URLSearchParams({
+    learner_user_id: learnerUserId,
+    assignment_id: assignmentId,
+    assignment_version: String(assignmentVersion),
+  });
+  return request<CoachEvidenceResponse>(
+    `/api/student-today/coach/evidence?${params.toString()}`,
     { signal },
   );
 }

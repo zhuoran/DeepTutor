@@ -6702,5 +6702,20 @@
   "Hint (level {{level}})": "提示（第 {{level}} 层）",
   "Hints used by the learner": "学生使用过的提示",
   "Used at": "使用时间",
-  "Independent mastery pending: this task is not yet verified as mastered independently.": "独立掌握待验：该任务尚未验证为独立掌握。"
+  "Independent mastery pending: this task is not yet verified as mastered independently.": "独立掌握待验：该任务尚未验证为独立掌握。",
+  "Cross-session learning evidence (same objective)": "跨会话学习证据（同一目标）",
+  "Loading cross-session evidence…": "正在加载跨会话证据…",
+  "Cross-session evidence is unavailable right now.": "跨会话证据暂时不可用。",
+  "Objective: {{id}} (v{{version}})": "学习目标：{{id}}（版本 {{version}}）",
+  "Tasks with the same objective: {{count}}": "同目标相关任务：{{count}} 笔",
+  "Next step: {{step}}": "下一步：{{step}}",
+  "Task {{id}} · created {{time}}": "任务 {{id}} · 创建于 {{time}}",
+  "School original answer": "校内原答",
+  "In-app attempts": "应用内作答",
+  "No attempts recorded for this task.": "该任务暂无应用内作答记录。",
+  "Answer not preserved (older record)": "未保留原始作答（旧记录）",
+  "Result: {{result}}": "结果：{{result}}",
+  "Correction reason: {{text}}": "订正理由：{{text}}",
+  "Self-check: {{text}}": "自检：{{text}}",
+  "No hints recorded for this task.": "该任务暂无提示记录。"
 }

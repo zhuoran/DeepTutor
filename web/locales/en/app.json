@@ -6702,5 +6702,20 @@
   "Hint (level {{level}})": "Hint (level {{level}})",
   "Hints used by the learner": "Hints used by the learner",
   "Used at": "Used at",
-  "Independent mastery pending: this task is not yet verified as mastered independently.": "Independent mastery pending: this task is not yet verified as mastered independently."
+  "Independent mastery pending: this task is not yet verified as mastered independently.": "Independent mastery pending: this task is not yet verified as mastered independently.",
+  "Cross-session learning evidence (same objective)": "Cross-session learning evidence (same objective)",
+  "Loading cross-session evidence…": "Loading cross-session evidence…",
+  "Cross-session evidence is unavailable right now.": "Cross-session evidence is unavailable right now.",
+  "Objective: {{id}} (v{{version}})": "Objective: {{id}} (v{{version}})",
+  "Tasks with the same objective: {{count}}": "Tasks with the same objective: {{count}}",
+  "Next step: {{step}}": "Next step: {{step}}",
+  "Task {{id}} · created {{time}}": "Task {{id}} · created {{time}}",
+  "School original answer": "School original answer",
+  "In-app attempts": "In-app attempts",
+  "No attempts recorded for this task.": "No attempts recorded for this task.",
+  "Answer not preserved (older record)": "Answer not preserved (older record)",
+  "Result: {{result}}": "Result: {{result}}",
+  "Correction reason: {{text}}": "Correction reason: {{text}}",
+  "Self-check: {{text}}": "Self-check: {{text}}",
+  "No hints recorded for this task.": "No hints recorded for this task."
 }
