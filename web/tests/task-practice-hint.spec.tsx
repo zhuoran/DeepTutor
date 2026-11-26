@@ -142,3 +142,66 @@ it("renders saved hints and the pending-independence note in review history", as
   await screen.findByText(HINT.text);
   expect(screen.getByText(/Independent mastery pending/)).toBeTruthy();
 });
+
+it("in-flight hint is aborted on unmount and a late response never shows; buttons stay locked while saving", async () => {
+  const root = render(
+    <TaskPractice
+      task={TASK}
+      workspace="math"
+      onSubmitted={() => {}}
+    />,
+  );
+  fireEvent.click(await root.findByRole("button", { name: "Start" }));
+  await root.findByText("0.72×60=____");
+  let resolveHint!: (value: Response) => void;
+  respond = ({ path }) => {
+    if (path === "/api/student-today/hint") {
+      const late = new Promise<Response>(resolve => { resolveHint = resolve; });
+      return late as unknown as Response;
+    }
+    return Response.json({});
+  };
+  fireEvent.click(root.getByRole("button", { name: "Hint" }));
+  await waitFor(() => expect(calls.some(c => c.path === "/api/student-today/hint")).toBe(true));
+  // 保存中：全部按钮经 busy 锁定，不存在并发 Start/Review 请求
+  expect(root.getByRole("button", { name: "Start" })).toBeDisabled();
+  // 卸载（换号/离开页面）：在途请求被卸载清理 abort
+  root.unmount();
+  await act(async () => {
+    resolveHint(Response.json({ hint: HINT, duplicate: false, independent_mastery_pending: true }));
+  });
+  // 重新挂载后不残留旧提示，也不展示迟到的帮助文本
+  render(
+    <TaskPractice
+      task={TASK}
+      workspace="math"
+      onSubmitted={() => {}}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Start" }));
+  await screen.findByText("0.72×60=____");
+  expect(screen.queryByText(HINT.text)).toBeNull();
+});
+
+it("disables the hint button before the first attempt and enables it after a submit", async () => {
+  render(
+    <TaskPractice
+      task={{ ...TASK, attempt_count: 0 }}
+      workspace="math"
+      onSubmitted={() => {}}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Start" }));
+  await screen.findByText("0.72×60=____");
+  // 首次未提交：禁用（服务端 hint_requires_attempt 校验兜底不变）
+  expect(screen.getByRole("button", { name: "Hint" })).toBeDisabled();
+
+  // 提交一次后启用
+  respond = ({ path }) =>
+    path === "/api/student-today/submit"
+      ? Response.json({ result: "incorrect", attempt_count: 1 })
+      : Response.json({});
+  fireEvent.change(screen.getByLabelText("Your answer"), { target: { value: "1.23" } });
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Hint" })).not.toBeDisabled());
+});

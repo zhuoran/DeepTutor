@@ -53,7 +53,6 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
   const [selfCheck, setSelfCheck] = useState("");
   const [result, setResult] = useState<string | null>(null);
   const [hintText, setHintText] = useState<string | null>(null);
-  const [hintPending, setHintPending] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const pending = useRef<AbortController | null>(null);
@@ -130,37 +129,18 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
   };
 
   const hint = () => {
-    if (!opened || hintText !== null || hintPending || pending.current) return;
-    setHintPending(true);
-    setError(false);
-    const controller = new AbortController();
+    if (!opened || hintText !== null) return;
     const { id, version } = opened.item;
-    void apiFetch(scopedUrl("/api/student-today/hint", workspace), {
-      cache: "no-store",
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify({
-        assignment_ref: task.assignment_ref,
-        item: { id, version },
-        content_manifest_sha256: opened.binding.content_manifest_sha256,
-      }),
-    })
-      .then(response => {
-        if (!response.ok) throw new Error("hint unavailable");
-        return response.json() as Promise<{ hint: HintEntry; duplicate: boolean }>;
-      })
-      .then(data => {
-        if (controller.signal.aborted) return;
-        // 先落盘成功、后展示；请求体不带任何自报内容/时间。
-        setHintText(data.hint.text);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setError(true);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setHintPending(false);
-      });
+    // 走共享 request 助手：pending.current 单飞（与 Start/Review/Submit 互斥）、
+    // 卸载清理 abort、busy 锁定全部按钮、迟到响应按 aborted 丢弃。
+    return request<{ hint: HintEntry; duplicate: boolean }>("/api/student-today/hint", data => {
+      // 先落盘成功、后展示；请求体不带任何自报内容/时间。
+      setHintText(data.hint.text);
+    }, {
+      assignment_ref: task.assignment_ref,
+      item: { id, version },
+      content_manifest_sha256: opened.binding.content_manifest_sha256,
+    });
   };
 
   const outcome = (value: string) => value === "correct" ? t("Correct")
@@ -186,7 +166,11 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
         <form className="space-y-2" onSubmit={event => { event.preventDefault(); void submit(); }}>
           <p>{opened.item.stem}</p>
           {hintText === null ? (
-            <button type="button" className={BUTTON} disabled={busy || hintPending} onClick={hint}>
+            <button type="button" className={BUTTON}
+              // 首次未提交前禁用（服务端 hint_requires_attempt 校验兜底不变）；
+              // task.attempt_count 为任务卡快照，result 非空=本次会话已提交过。
+              disabled={busy || (task.attempt_count === 0 && result === null)}
+              onClick={hint}>
               {t("Hint")}
             </button>
           ) : (
