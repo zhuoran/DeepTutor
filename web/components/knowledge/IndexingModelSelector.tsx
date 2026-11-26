@@ -116,7 +116,9 @@ export default function IndexingModelSelector({
   );
   const reasoningOptions = (
     selected
-      ? selected.supported_reasoning_efforts !== undefined
+      ? // Array.isArray, not `!== undefined`: a serialized null must fall
+        // through to the tables like an absent field.
+        Array.isArray(selected.supported_reasoning_efforts)
         ? reasoningEffortOptionsFromSupportedLevels(
             selected.supported_reasoning_efforts,
           )

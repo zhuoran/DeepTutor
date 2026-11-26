@@ -102,27 +102,35 @@ def redacted_model_access(user_id: str | None = None) -> dict[str, list[dict[str
                 continue
             if is_owner_bound(effective):
                 continue
-            result["llm"].append(
-                {
-                    "profile_id": profile_id,
-                    "model_id": str(model_id),
-                    "name": (model or {}).get("name") or str(model_id),
-                    "model": (model or {}).get("model") or "",
-                    "provider": effective.get("binding") or "",
-                    "profile_name": effective.get("name") or profile_id,
-                    "reasoning_effort": (model or {}).get("reasoning_effort"),
-                    "supported_reasoning_efforts": (model or {}).get(
-                        "codex_supported_reasoning_levels"
-                    ),
-                    **{
-                        f"declared_{key}": value
-                        for key, value in ((model or {}).get("capabilities") or {}).items()
-                        if key in {"reasoning", "vision"} and type(value) is bool
-                    },
-                    "source": "admin",
-                    "available": model is not None,
-                }
-            )
+            row: dict[str, Any] = {
+                "profile_id": profile_id,
+                "model_id": str(model_id),
+                "name": (model or {}).get("name") or str(model_id),
+                "model": (model or {}).get("model") or "",
+                "provider": effective.get("binding") or "",
+                "profile_name": effective.get("name") or profile_id,
+                "reasoning_effort": (model or {}).get("reasoning_effort"),
+                **{
+                    f"declared_{key}": value
+                    for key, value in ((model or {}).get("capabilities") or {}).items()
+                    if key in {"reasoning", "vision"} and type(value) is bool
+                },
+                "source": "admin",
+                "available": model is not None,
+            }
+            # Only an actual list is published; a model without live levels
+            # (every non-Codex one) omits the key, matching list_llm_options.
+            # A literal None serialized as null used to reach the frontend's
+            # `supported_reasoning_efforts !== undefined` check and crash the
+            # chat composer (Z18).
+            supported_levels = (model or {}).get("codex_supported_reasoning_levels")
+            if isinstance(supported_levels, list):
+                row["supported_reasoning_efforts"] = [
+                    str(level).strip().lower()
+                    for level in supported_levels
+                    if str(level).strip()
+                ]
+            result["llm"].append(row)
     if user_id == user.id:
         # Only ever the caller's OWN personal models. An administrator
         # inspecting somebody's grants asks for that user's id, and their
@@ -155,8 +163,14 @@ def allowed_llm_options() -> dict[str, Any]:
             "model": item.get("model") or "",
             "provider": item.get("provider") or "",
             "reasoning_effort": item.get("reasoning_effort"),
-            "supported_reasoning_efforts": item.get("supported_reasoning_efforts"),
-            **{key: item[key] for key in ("declared_reasoning", "declared_vision") if key in item},
+            # Copied only when present (rows above omit the key when a model
+            # has no live levels) — a null here crashes the frontend's
+            # `!== undefined` guard.
+            **{
+                key: item[key]
+                for key in ("supported_reasoning_efforts", "declared_reasoning", "declared_vision")
+                if key in item
+            },
             "source": item.get("source") or "admin",
             "is_active_default": (
                 item.get("profile_id") == active_profile_id

@@ -303,19 +303,21 @@ export function supportedReasoningEffortValues(
   option: ReasoningEffortModelOption | null | undefined,
 ): string[] {
   if (!option) return [];
-  const offered =
-    option.supported_reasoning_efforts !== undefined
-      ? reasoningEffortOptionsFromSupportedLevels(
-          option.supported_reasoning_efforts,
-        )
-      : reasoningEffortOptions(
-          option.provider,
-          option.model,
-          // Deliberately empty: passing the current override would re-add it
-          // through the tables' reset-recovery path (#641 review blocker).
-          "",
-          option.declared_reasoning,
-        );
+  // Array.isArray, not `!== undefined`: a serialized null (older backends
+  // sent null for granted models without live levels, crashing the chat
+  // composer) must fall through to the tables like an absent field.
+  const offered = Array.isArray(option.supported_reasoning_efforts)
+    ? reasoningEffortOptionsFromSupportedLevels(
+        option.supported_reasoning_efforts,
+      )
+    : reasoningEffortOptions(
+        option.provider,
+        option.model,
+        // Deliberately empty: passing the current override would re-add it
+        // through the tables' reset-recovery path (#641 review blocker).
+        "",
+        option.declared_reasoning,
+      );
   return offered
     .map((item) => item.value)
     .filter((value) => VALID_REASONING_EFFORTS.has(value));

@@ -104,24 +104,31 @@ def personal_llm_rows() -> list[dict[str, Any]]:
             model_id = str(model.get("id") or "")
             if not model_id:
                 continue
-            rows.append(
-                {
-                    "profile_id": profile_id,
-                    "model_id": model_id,
-                    "name": model.get("name") or model_id,
-                    "model": model.get("model") or "",
-                    "provider": profile.get("binding") or "",
-                    "reasoning_effort": model.get("reasoning_effort"),
-                    "supported_reasoning_efforts": model.get("codex_supported_reasoning_levels"),
-                    **{
-                        f"declared_{key}": value
-                        for key, value in (model.get("capabilities") or {}).items()
-                        if key in {"reasoning", "vision"} and type(value) is bool
-                    },
-                    "source": "personal",
-                    "available": True,
-                }
-            )
+            row: dict[str, Any] = {
+                "profile_id": profile_id,
+                "model_id": model_id,
+                "name": model.get("name") or model_id,
+                "model": model.get("model") or "",
+                "provider": profile.get("binding") or "",
+                "reasoning_effort": model.get("reasoning_effort"),
+                **{
+                    f"declared_{key}": value
+                    for key, value in (model.get("capabilities") or {}).items()
+                    if key in {"reasoning", "vision"} and type(value) is bool
+                },
+                "source": "personal",
+                "available": True,
+            }
+            # Publish only a real list, matching list_llm_options; a null
+            # crashes the frontend's `!== undefined` guard (Z18).
+            supported_levels = model.get("codex_supported_reasoning_levels")
+            if isinstance(supported_levels, list):
+                row["supported_reasoning_efforts"] = [
+                    str(level).strip().lower()
+                    for level in supported_levels
+                    if str(level).strip()
+                ]
+            rows.append(row)
     return rows
 
 
