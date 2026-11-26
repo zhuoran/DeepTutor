@@ -11,11 +11,12 @@
   在同一个 BEGIN IMMEDIATE 事务内；任一步失败全部回滚，无半条记录。
 - 幂等：同 (student, assignment, objective, stem, answer, grading) 重复提交返回原记录 duplicate。
 - 回看：授权教练按任务回看已确认原答（含版本与摘要）；学生/其他教练不可见。
+- 跨会话证据（Z19）：授权教练以已下发任务锚定同目标，跨任务只读聚合
+  原答/作答/提示（service 层聚合）；无自动掌握判定。
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import hashlib
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -29,13 +30,19 @@ from deeptutor.multi_user.context import get_current_user
 from deeptutor.multi_user.guardians import guardian_can_access
 from deeptutor.student_today import ledger_core
 from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
-from deeptutor.student_today.service import project_attempts, project_hints
+from deeptutor.student_today.service import (
+    COACH_ANSWERS_TABLE as _TABLE,
+    coach_answer_content_sha as _content_sha,
+    coach_answer_row as _confirmed_row,
+    objective_task_evidence,
+    project_hints,
+    was_issued,
+)
 
 router = APIRouter(route_class=PrivateTaskRoute)
 
 _ID = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
 _MAX_TEXT = 500
-_TABLE = "coach_answers"
 
 
 class _Ref(BaseModel):
@@ -92,19 +99,8 @@ def _ensure_table(db) -> None:
     )
 
 
-def _content_sha(stem: str, answer: str, grading_note: str) -> str:
-    return hashlib.sha256(ledger_core.canonical([stem, answer, grading_note]).encode("utf-8")).hexdigest()
-
-
-def _confirmed_row(db, student: str, evidence: dict):
-    row = db.execute(
-        f"SELECT stem, answer, grading_note, answer_sha256, created_at FROM {_TABLE} "
-        "WHERE answer_ref=? AND student_id=? AND objective_ref=?",
-        (evidence["answer_ref"], student, ledger_core.canonical(evidence["objective_ref"])),
-    ).fetchone()
-    ledger_core.require(row is not None, "missing_coach_answer")
-    ledger_core.require(row[3] == evidence["answer_sha256"] == _content_sha(*row[:3]), "corrupt_coach_answer")
-    return row
+# 原答内容摘要与已确认行校验已下沉 service（录入落账与各回看共用同一契约）；
+# 本文件经导入别名继续引用，不重写既有录入与回看事务。
 
 
 def _issue_draft_task(db, tasks: dict, student: str, ref: dict, now: str, coach_id: str) -> None:
@@ -250,7 +246,6 @@ def record_answer(body: AnswerRecord, payload=Depends(require_auth)) -> dict:
 @router.get("/student-today/coach/answers")
 def coach_review(
     assignment_id: str = Query(pattern=_ID), assignment_version: int = Query(1, gt=0),
-    student_ref_id: str | None = Query(None, pattern=_ID),
     payload=Depends(require_auth),
 ) -> dict:
     coach_id = _coach(payload)
@@ -258,12 +253,7 @@ def coach_review(
     try:
         with ledger_core.connection(_db_path()) as db:
             tasks, _ = ledger_core.replay(db)
-            # Z19：同 assignment_ref 可跨学生存在；页面显式传当前学生时按双键锚定，
-            # 老调用不传 student_ref_id 则保持旧行为（取首个匹配）。
-            if student_ref_id is not None:
-                task = tasks.get(ledger_core.task_key(student_ref_id, ref))
-            else:
-                task = next((t for t in tasks.values() if t["assignment_ref"] == ref), None)
+            task = next((t for t in tasks.values() if t["assignment_ref"] == ref), None)
             if task is None:
                 raise _err(404, "task_not_found", "任务不存在。")
             student = task["student_id"]
@@ -306,39 +296,16 @@ def coach_evidence(
     try:
         with ledger_core.connection(_db_path()) as db:
             tasks, _ = ledger_core.replay(db)
-            task = tasks.get(ledger_core.task_key(student_id, ref))
-            if task is None or task["status"] == "draft":
+            # Z19 锚定与聚合用同一"已下发"规则（service.was_issued）：
+            # 排除草稿与从草稿暂停的任务，保留已下发后暂停的任务。
+            anchor = tasks.get(ledger_core.task_key(student_id, ref))
+            if anchor is None or not was_issued(anchor):
                 raise _err(404, "task_not_found", "锚定任务不存在或尚未下发。")
-            objective_ref = (task.get("definition") or {}).get("objective_ref")
+            objective_ref = (anchor.get("definition") or {}).get("objective_ref")
             if objective_ref is None:
                 raise _err(404, "objective_missing", "锚定任务缺少学习目标，无法跨会话回查。")
-            # Z19 跨会话回查：同学生+同 objective_ref（精确相等，含版本）+已下发的任务；
-            # 排除草稿与无关目标；按创建时间升序、task_key 兜底，输出稳定。
-            related = [
-                (evidence_task["events"][0]["at"], key, evidence_task)
-                for key, evidence_task in tasks.items()
-                if key[0] == student_id
-                and evidence_task["status"] != "draft"
-                and (evidence_task.get("definition") or {}).get("objective_ref") == objective_ref
-            ]
-            related.sort(key=lambda entry: (entry[0], entry[1]))
-            task_evidence = []
-            for _, _, evidence_task in related:
-                school_answers = []
-                evidence = evidence_task.get("coach_answer")
-                if evidence is not None:
-                    stem, answer, grading_note, _, created_at = _confirmed_row(db, student_id, evidence)
-                    school_answers.append({**evidence, "stem": stem, "answer": answer,
-                                           "grading_note": grading_note, "created_at": created_at,
-                                           "assignment_ref": dict(evidence_task["assignment_ref"])})
-                task_evidence.append({
-                    "assignment_ref": dict(evidence_task["assignment_ref"]),
-                    "status": evidence_task["status"],
-                    "created_at": evidence_task["events"][0]["at"],
-                    "school_answers": school_answers,
-                    "attempts": project_attempts(db, evidence_task),
-                    "hints": project_hints(evidence_task),
-                })
+            # 跨任务聚合（筛选/排序/原答行）下沉 service.objective_task_evidence。
+            task_evidence = objective_task_evidence(db, tasks, student_id, objective_ref)
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "跨会话证据暂不可用。") from None
     # Z19：台账原始事实跨会话只读聚合；受助答对/无提示的正确均非独立证据，待验恒真。

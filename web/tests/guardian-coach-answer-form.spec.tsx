@@ -18,6 +18,7 @@ import {
   type CoachTasksResponse,
 } from "@/lib/guardian-api";
 import { initI18n } from "@/i18n/init";
+import { formatDate } from "@/lib/datetime";
 
 vi.mock("@/lib/guardian-api", () => ({
   getGuardianReport: vi.fn(),
@@ -42,6 +43,17 @@ vi.mock("@/features/settings/store/useStagedSettings", () => ({
 
 initI18n("en");
 afterEach(cleanup);
+
+// Z19 review：时间按界面语言本地化展示，spec 侧复刻组件 formatAt 的同一 formatDate
+// 调用（en → en-US）保证断言与渲染一致；\s 折叠对齐 testing-library 的文本归一化。
+const formatAt = (value: string) =>
+  formatDate(new Date(value), "en", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).replace(/\s+/g, " ");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -352,7 +364,7 @@ it("shows the learner's saved hint text, level, time, and the pending note", asy
   await screen.findByText("Hints used by the learner");
   expect(screen.getByText(/Estimate first, then multiply as integers/)).toBeTruthy();
   expect(screen.getByText(/Hint \(level 1\)/)).toBeTruthy();
-  expect(screen.getByText(/Used at: 2026-11-26T10:00:00Z/)).toBeTruthy();
+  expect(screen.getByText(`Used at: ${formatAt("2026-11-26T10:00:00Z")}`)).toBeTruthy();
   expect(
     screen.getByText(/Independent mastery pending: this task is not yet verified as mastered independently./),
   ).toBeTruthy();
@@ -463,7 +475,7 @@ it("renders cross-session evidence across tasks with per-task attribution and ne
     engineering_simulation: true,
   });
 
-  render(<GuardianSettingsPage />);
+  const view = render(<GuardianSettingsPage />);
   fireEvent.click(await screen.findByRole("button", { name: /Learner A/ }));
 
   await screen.findByText("Cross-session learning evidence (same objective)");
@@ -475,27 +487,35 @@ it("renders cross-session evidence across tasks with per-task attribution and ne
       expect.any(AbortSignal),
     );
   });
-  // Z19：页面显式传当前学生，同 assignment_ref 只锚定该学生的任务
+  // R3：回看调用保持旧单任务行为（不传 student_ref_id；台账 apply 已强制 task_owner_conflict）
   await waitFor(() => {
-    expect(getCoachAnswers).toHaveBeenCalledWith(
-      "asg_1",
-      1,
-      expect.objectContaining({ studentRefId: "stu_A" }),
-    );
+    expect(getCoachAnswers).toHaveBeenCalledWith("asg_1", 1, expect.any(AbortSignal));
   });
 
+  // R4：下一步指引为界面本地化文案，不透传 API 固定中文
   expect(
-    screen.getByText(/Next step: 核对算理与自检，再安排独立复测。/),
+    screen.getByText(
+      "Next step: verify the calculation reasoning and the learner's self-check, then arrange an independent retest.",
+    ),
   ).toBeTruthy();
-  expect(screen.getByText(/Task asg_1 · created 2026-11-21T10:00:00Z/)).toBeTruthy();
-  expect(screen.getByText(/Task asg_2 · created 2026-11-22T10:00:00Z/)).toBeTruthy();
-  // 首次作答/订正/自检/提示按来源与归属任务展示
+  // 任务归属与发生时间本地化展示，按时间稳定排列
+  expect(screen.getByText(`Task asg_1 · created ${formatAt("2026-11-21T10:00:00Z")}`)).toBeTruthy();
+  expect(screen.getByText(`Task asg_2 · created ${formatAt("2026-11-22T10:00:00Z")}`)).toBeTruthy();
+  // 首次作答与订正按来源标识，订正原因与自检随行展示
+  expect(screen.getByText(/First in-app attempt/)).toBeTruthy();
+  expect(screen.getByText(/Correction attempt/)).toBeTruthy();
   expect(screen.getByText(/^1\.23$/)).toBeTruthy();
+  expect(screen.getByText(/Result: incorrect/)).toBeTruthy();
+  expect(screen.getByText(/Result: correct/)).toBeTruthy();
   expect(screen.getByText(/Correction reason: misplaced decimal point/)).toBeTruthy();
   expect(screen.getByText(/Self-check: verified magnitude by estimating/)).toBeTruthy();
   expect(screen.getByText(/Estimate first, then multiply as integers/)).toBeTruthy();
-  // 校内原答归属第二笔任务，带发生时间
+  // R4：校内原答完整展示题面＋作答（作答值同时出现在订正行），归属时间已本地化
+  expect(screen.getByText("0.72 x 60 = ?")).toBeTruthy();
+  expect(screen.getAllByText("43.2")).toHaveLength(2);
   expect(
-    screen.getByText(/43\.2 \(Used at: 2026-11-22T09:00:00Z\)/),
+    screen.getByText(`· Used at: ${formatAt("2026-11-22T09:00:00Z")}`),
   ).toBeTruthy();
+  // 界面不再出现原始 ISO 时间串（全部经本地化渲染）
+  expect(view.container.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
 });

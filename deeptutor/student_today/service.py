@@ -94,6 +94,86 @@ def project_attempts(db, task: dict) -> list[dict]:
     return attempts
 
 
+# Z19：coach_answers 表存储契约（写入方=student_today_coach.record_answer）。
+# 表名与原答行校验在此单一事实源：录入落账、单任务回看、跨会话聚合共用，不复制 SQL。
+COACH_ANSWERS_TABLE = "coach_answers"
+
+
+def coach_answer_content_sha(stem: str, answer: str, grading_note: str) -> str:
+    """已确认原答的内容摘要：录入落账与回看校验共用（防行内容被改写）。"""
+    return hashlib.sha256(ledger_core.canonical([stem, answer, grading_note]).encode("utf-8")).hexdigest()
+
+
+def coach_answer_row(db, student: str, evidence: dict) -> tuple:
+    """已确认校内原答行：按台账 evidence 事件查表并校验摘要（各回看入口共用）。
+
+    行缺失=台账不自洽（missing_coach_answer）；行内容与录入摘要不符=corrupt_coach_answer。
+    """
+    row = db.execute(
+        f"SELECT stem, answer, grading_note, answer_sha256, created_at FROM {COACH_ANSWERS_TABLE} "
+        "WHERE answer_ref=? AND student_id=? AND objective_ref=?",
+        (evidence["answer_ref"], student, ledger_core.canonical(evidence["objective_ref"])),
+    ).fetchone()
+    ledger_core.require(row is not None, "missing_coach_answer")
+    ledger_core.require(
+        row[3] == evidence["answer_sha256"] == coach_answer_content_sha(*row[:3]),
+        "corrupt_coach_answer",
+    )
+    return row
+
+
+def was_issued(task: dict) -> bool:
+    """已下发 = 台账发生过 draft→issued（其后暂停/恢复不影响）；从草稿暂停的从未下发。
+
+    台账允许 draft→paused（paused_from="draft"）：只看 status 会把从未下发的暂停
+    草稿误当学习证据。跨会话证据的锚定与聚合一律用本规则（现有事件字段，不改状态机）。
+    """
+    return any(
+        event["event_type"] == "state_changed" and event["payload"]["to_status"] == "issued"
+        for event in task["events"]
+    )
+
+
+def objective_task_evidence(db, tasks: dict, student_id: str, objective_ref: dict) -> list[dict]:
+    """Z19 跨会话证据聚合（只读）：同学生 + 精确同 objective_ref（含版本）+ 已下发的全部任务。
+
+    按创建时间升序（ledger_core.timestamp 时区感知），任务键作稳定次键；
+    原答/作答/提示全部复用既有投影，无第二存储、不复制评分逻辑；
+    排除草稿与从草稿暂停的任务（was_issued）。
+    """
+    related = []
+    for key, task in tasks.items():
+        if key[0] != student_id or not was_issued(task):
+            continue
+        if (task.get("definition") or {}).get("objective_ref") != objective_ref:
+            continue
+        related.append((ledger_core.timestamp(task["events"][0]["at"]), key, task))
+    related.sort(key=lambda entry: (entry[0], entry[1]))
+    collected = []
+    for _, _, task in related:
+        school_answers = []
+        evidence = task.get("coach_answer")
+        if evidence is not None:
+            stem, answer, grading_note, _, created_at = coach_answer_row(db, student_id, evidence)
+            school_answers.append({
+                **evidence,
+                "stem": stem,
+                "answer": answer,
+                "grading_note": grading_note,
+                "created_at": created_at,
+                "assignment_ref": dict(task["assignment_ref"]),
+            })
+        collected.append({
+            "assignment_ref": dict(task["assignment_ref"]),
+            "status": task["status"],
+            "created_at": task["events"][0]["at"],
+            "school_answers": school_answers,
+            "attempts": project_attempts(db, task),
+            "hints": project_hints(task),
+        })
+    return collected
+
+
 _VISIBLE_STATUSES = ("issued", "in_progress", "awaiting_check", "needs_support", "paused")
 
 _NO_STORE_HEADERS = {

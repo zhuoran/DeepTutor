@@ -3,18 +3,21 @@
 真实模块挂载（learning 面）+ 真实认证 + guardians 关系 + 真实学生作答/提示流。
 覆盖：同学生同目标两笔任务（其一含校内原答）跨会话聚合；另一目标与另一学生被排除；
 草稿锚定诚实 404；未授权教练/学生本人/未登录拒绝；跨应用实例（等价跨登录）持久；
-coach_review 双键（学生+任务）防同 assignment_ref 跨学生碰撞。
+同一"已下发"规则：已下发后暂停保留、从草稿暂停（从未下发）排除；
+coach_review 保持旧行为（无 student_ref_id，台账 task_owner_conflict 已禁跨学生）。
 """
 from __future__ import annotations
 
 import csv
 import hashlib
 import json
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
+from deeptutor.student_today import ledger_core
 from tests.api.test_student_today import (
     PKG_SAMPLE,
     _digest_of,
@@ -33,10 +36,25 @@ HINT_TEXT = (
 )
 
 
+def _pause_now(db_path, student: str, ref_id: str, from_status: str) -> None:
+    """夹具固定时间戳之后的真实暂停事件：at 取当前时刻，避免 event_time_reversed。"""
+    ledger_core.append_event(db_path, {
+        "schema_version": 1,
+        "event_id": f"ev_pause_{ref_id}",
+        "student_id": student,
+        "assignment_ref": {"id": ref_id, "version": 1},
+        "at": datetime.now(timezone.utc).isoformat(),
+        "actor": {"kind": "human", "id": "fixture_coach"},
+        "event_type": "state_changed",
+        "payload": {"from_status": from_status, "to_status": "paused", "reason": "z19-review"},
+    })
+
+
 @pytest.fixture()
 def evidence_case(env, mu_isolated_root, auth_on, monkeypatch, tmp_path):
     """同学生同目标两笔任务（asg_school 含校内原答，asg_fix 无原答）；
-    asg_other=另一目标、stu_B/asg_b=另一学生、asg_draft=草稿锚定，全部为排除/拒绝对照。"""
+    asg_other=另一目标、stu_B/asg_b=另一学生、asg_draft=草稿锚定、
+    asg_paused_draft=从草稿暂停（从未下发），全部为排除/拒绝对照。"""
     from deeptutor.api.routers import student_today_items
     from deeptutor.multi_user.guardians import authorize_guardian
     from deeptutor.multi_user.identity import load_users, save_user
@@ -46,10 +64,13 @@ def evidence_case(env, mu_isolated_root, auth_on, monkeypatch, tmp_path):
     approved_fixture(env, None, auth_on, tmp_path, objective=objective)
     # 第二笔同目标任务：保持草稿，走真实 record_answer 确认原答并下发
     seed_ledger(env["db"], "stu_A", ["asg_school"], objective=objective, issue=False)
-    # 对照：同学生另一目标 / 另一学生同目标 / 同目标但未下发的草稿
+    # 对照：同学生另一目标 / 另一学生同目标 / 同目标但未下发的草稿 /
+    # 从草稿暂停（从未下发，不算学习证据）
     seed_ledger(env["db"], "stu_A", ["asg_other"], objective={"id": "obj_fixture_other", "version": 1})
     seed_ledger(env["db"], "stu_B", ["asg_b"], objective=objective)
     seed_ledger(env["db"], "stu_A", ["asg_draft"], objective=objective, issue=False)
+    seed_ledger(env["db"], "stu_A", ["asg_paused_draft"], objective=objective, issue=False)
+    _pause_now(env["db"], "stu_A", "asg_paused_draft", "draft")
     # 学生真实作答需要注册表里有可打开的内容包（两任务共用同一工程夹具包）
     pkg = tmp_path / "fixture_pkg"
     manifest_sha = hashlib.sha256((pkg / "manifest.json").read_bytes()).hexdigest()
@@ -132,6 +153,7 @@ def evidence_case(env, mu_isolated_root, auth_on, monkeypatch, tmp_path):
     return {
         "client": client,
         "student_client": sc,
+        "db": env["db"],
         "objective": objective,
         "uid_of": uid_of,
         "answer_ref": answer_ref,
@@ -197,6 +219,7 @@ def test_evidence_excludes_other_objective_and_other_student(evidence_case):
     assert "asg_other" not in ids  # 另一目标不混入
     assert "asg_b" not in ids      # 另一学生不混入
     assert "asg_draft" not in ids  # 未下发的草稿不算学习证据
+    assert "asg_paused_draft" not in ids  # 从草稿暂停：从未下发，同样不算
     # 锚定另一目标任务时，仅返回该目标下的任务
     other = case["client"].get("/api/student-today/coach/evidence", params={
         "learner_user_id": case["uid_of"]("learner-a"),
@@ -234,6 +257,26 @@ def test_evidence_anchor_draft_or_missing_404(evidence_case):
     draft = client.get("/api/student-today/coach/evidence",
                        params=dict(base, assignment_id="asg_draft"), headers=g1)
     assert draft.status_code == 404 and draft.json()["detail"]["code"] == "task_not_found"
+    # 从草稿暂停（从未下发）：与草稿同样不可作锚定
+    paused_draft = client.get("/api/student-today/coach/evidence",
+                              params=dict(base, assignment_id="asg_paused_draft"), headers=g1)
+    assert paused_draft.status_code == 404
+    assert paused_draft.json()["detail"]["code"] == "task_not_found"
+
+
+def test_evidence_keeps_task_paused_after_issue(evidence_case):
+    """R1 同一"已下发"规则：已下发后暂停的任务保留（仍是学习证据），
+    从草稿暂停的任务排除（status 相同，区分在 paused_from/事件史）。"""
+    case = evidence_case
+    _pause_now(case["db"], "stu_A", "asg_fix", "in_progress")
+    body = case["client"].get("/api/student-today/coach/evidence", params=case["params"],
+                              headers=case["g1"]).json()
+    by_id = {t["assignment_ref"]["id"]: t for t in body["tasks"]}
+    assert by_id["asg_fix"]["status"] == "paused"  # 已下发后暂停：保留，原答/作答/提示仍可回查
+    assert [a["answer"] for a in by_id["asg_fix"]["attempts"]] == ["9.99"]
+    assert [hint["intervention_id"] for hint in by_id["asg_fix"]["hints"]] == [case["fix_hint"]["intervention_id"]]
+    assert "asg_paused_draft" not in by_id  # 从草稿暂停：排除，不混入证据
+    assert "asg_draft" not in by_id
 
 
 def test_evidence_persists_across_app_instance_and_logins(evidence_case, auth_on, monkeypatch):
@@ -261,26 +304,23 @@ def test_evidence_persists_across_app_instance_and_logins(evidence_case, auth_on
     assert [hint["text"] for hint in body["hints"]] == [HINT_TEXT]
 
 
-def test_coach_review_double_keyed_by_student(evidence_case):
-    """页面显式传学生：同 assignment_ref 只锚定该学生的任务；老调用不传仍兼容。"""
+def test_coach_review_legacy_single_task_answer(evidence_case):
+    """R3 回滚双键：/coach/answers 保持旧行为（无 student_ref_id 参数）。
+
+    台账 apply 已强制 task_owner_conflict（同 assignment_ref 不可跨学生），
+    双键防碰撞前提不成立；越权仍由授权范围挡住，单任务回看不因 Z19 变化。
+    """
     case = evidence_case
-    client, g1, g2 = case["client"], case["g1"], case["g2"]
+    client = case["client"]
     base = {"assignment_id": "asg_school", "assignment_version": 1}
-    legacy = client.get("/api/student-today/coach/answers", params=base, headers=g1)
-    assert legacy.status_code == 200 and legacy.json()["answers"]  # 老调用兼容
-    scoped = client.get("/api/student-today/coach/answers",
-                        params=dict(base, student_ref_id="stu_A"), headers=g1)
-    assert scoped.status_code == 200, scoped.text
-    assert scoped.json()["answers"][0]["answer_ref"] == case["answer_ref"]
-    assert [hint["intervention_id"] for hint in scoped.json()["hints"]] == [case["school_hint"]["intervention_id"]]
-    # 学生键指向没有该任务的学生：按双键找不到 → 404（而非张冠李戴）
-    wrong_student = client.get("/api/student-today/coach/answers",
-                               params=dict(base, student_ref_id="stu_B"), headers=g1)
-    assert wrong_student.status_code == 404
-    # 学生键指向另一学生的真实任务：授权范围未覆盖 → 403
+    legacy = client.get("/api/student-today/coach/answers", params=base, headers=case["g1"])
+    assert legacy.status_code == 200, legacy.text
+    body = legacy.json()
+    assert body["answers"][0]["answer_ref"] == case["answer_ref"]
+    assert body["answers"][0]["stem"] == "0.72×60=____（校内卷）"
+    assert [hint["intervention_id"] for hint in body["hints"]] == [case["school_hint"]["intervention_id"]]
+    # 未授权教练拒绝；查另一学生的任务（授权范围外）也拒绝
+    assert client.get("/api/student-today/coach/answers", params=base, headers=case["g2"]).status_code == 403
     other = client.get("/api/student-today/coach/answers",
-                       params={"assignment_id": "asg_b", "assignment_version": 1, "student_ref_id": "stu_B"},
-                       headers=g1)
+                       params={"assignment_id": "asg_b", "assignment_version": 1}, headers=case["g1"])
     assert other.status_code == 403
-    assert client.get("/api/student-today/coach/answers",
-                      params=dict(base, student_ref_id="stu_A"), headers=g2).status_code == 403

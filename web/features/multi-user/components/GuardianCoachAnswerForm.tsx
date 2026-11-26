@@ -14,6 +14,7 @@ import {
   type CoachTaskItem,
   type RecordCoachAnswerResult,
 } from "@/lib/guardian-api";
+import { formatDate, type Language } from "@/lib/datetime";
 
 interface Props {
   learnerUserId: string;
@@ -24,11 +25,25 @@ function taskKey(task: CoachTaskItem): string {
   return `${task.assignment_ref.id}@${task.assignment_ref.version}`;
 }
 
+// Z19：台账时间是 ISO 字符串；界面按当前语言本地化显示（无效值回退原文，旧记录友好）。
+function formatAt(value: string, lang: Language): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : formatDate(date, lang, {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+}
+
 export function GuardianCoachAnswerForm({
   learnerUserId,
   learnerUsername,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const requestGen = useRef(0);
   const submitAbort = useRef<AbortController | null>(null);
   const reviewAbort = useRef<AbortController | null>(null);
@@ -133,8 +148,7 @@ export function GuardianCoachAnswerForm({
     void getCoachAnswers(
       selectedTask.assignment_ref.id,
       selectedTask.assignment_ref.version,
-      // Z19：页面显式传当前学生，同 assignment_ref 只锚定该学生的任务。
-      { studentRefId: selectedTask.student_ref.id, signal: controller.signal },
+      controller.signal,
     )
       .then((res) => {
         if (gen !== requestGen.current || controller.signal.aborted) return;
@@ -384,7 +398,8 @@ export function GuardianCoachAnswerForm({
                         <span className="whitespace-pre-wrap break-words">{entry.text}</span>
                       </div>
                       <div className="text-[var(--muted-foreground)]">
-                        {t("Used at")}: {entry.at}
+                        {t("Used at")}:{" "}
+                        {formatAt(entry.at, i18n.language as Language)}
                       </div>
                     </div>
                   ))}
@@ -452,9 +467,10 @@ export function GuardianCoachAnswerForm({
                       count: evidence.tasks.length,
                     })}
                   </p>
-                  {/* 独立掌握待验横幅在上方回看区按任务展示；跨会话区只给固定下一步指引。 */}
+                  {/* 独立掌握待验横幅在上方回看区按任务展示；跨会话区给固定下一步指引
+                      （界面本地化文案，不透传 API 固定中文）。 */}
                   <p className="font-medium">
-                    {t("Next step: {{step}}", { step: evidence.next_step })}
+                    {t("Next step: verify the calculation reasoning and the learner's self-check, then arrange an independent retest.")}
                   </p>
                   {evidence.tasks.map((task) => (
                     <div
@@ -464,7 +480,7 @@ export function GuardianCoachAnswerForm({
                       <div className="font-medium">
                         {t("Task {{id}} · created {{time}}", {
                           id: task.assignment_ref.id,
-                          time: task.created_at,
+                          time: formatAt(task.created_at, i18n.language as Language),
                         })}
                       </div>
                       <div>
@@ -477,9 +493,33 @@ export function GuardianCoachAnswerForm({
                           </span>
                         ) : (
                           task.school_answers.map((entry) => (
-                            <span key={entry.answer_ref}>
-                              {entry.answer} ({t("Used at")}: {entry.created_at})
-                            </span>
+                            <div key={entry.answer_ref} className="space-y-0.5">
+                              <div>
+                                <span className="text-[var(--muted-foreground)]">
+                                  {t("School question stem")}:{" "}
+                                </span>
+                                <span>{entry.stem}</span>
+                              </div>
+                              <div>
+                                <span className="text-[var(--muted-foreground)]">
+                                  {t("Original answer")}:{" "}
+                                </span>
+                                <span>{entry.answer}</span>
+                                <span className="text-[var(--muted-foreground)]">
+                                  {" · "}
+                                  {t("Used at")}:{" "}
+                                  {formatAt(entry.created_at, i18n.language as Language)}
+                                </span>
+                              </div>
+                              {entry.grading_note && (
+                                <div>
+                                  <span className="text-[var(--muted-foreground)]">
+                                    {t("Grading note (optional)")}:{" "}
+                                  </span>
+                                  <span>{entry.grading_note}</span>
+                                </div>
+                              )}
+                            </div>
                           ))
                         )}
                       </div>
@@ -493,18 +533,27 @@ export function GuardianCoachAnswerForm({
                             {t("No attempts recorded for this task.")}
                           </span>
                         ) : (
-                          task.attempts.map((entry) => (
-                            <div key={entry.attempt_id}>
-                              <span>
-                                {entry.answer ??
-                                  t("Answer not preserved (older record)")}
-                              </span>
-                              <span className="text-[var(--muted-foreground)]">
-                                {" · "}
+                          task.attempts.map((entry, index) => (
+                            <div key={entry.attempt_id} className="space-y-0.5">
+                              {/* 首次作答与订正可分辨：无提示的正确也不据此判独立掌握。 */}
+                              <div>
+                                <span className="font-medium">
+                                  {index === 0
+                                    ? t("First in-app attempt")
+                                    : t("Correction attempt")}
+                                  :{" "}
+                                </span>
+                                <span>
+                                  {entry.answer ??
+                                    t("Answer not preserved (older record)")}
+                                </span>
+                              </div>
+                              <div className="text-[var(--muted-foreground)]">
                                 {t("Result: {{result}}", { result: entry.result })}
                                 {" · "}
-                                {t("Used at")}: {entry.at}
-                              </span>
+                                {t("Used at")}:{" "}
+                                {formatAt(entry.at, i18n.language as Language)}
+                              </div>
                               {entry.correction_reason && (
                                 <div className="text-[var(--muted-foreground)]">
                                   {t("Correction reason: {{text}}", {
@@ -541,7 +590,8 @@ export function GuardianCoachAnswerForm({
                               </span>
                               <span className="text-[var(--muted-foreground)]">
                                 {" · "}
-                                {t("Used at")}: {hint.at}
+                                {t("Used at")}:{" "}
+                                {formatAt(hint.at, i18n.language as Language)}
                               </span>
                             </div>
                           ))

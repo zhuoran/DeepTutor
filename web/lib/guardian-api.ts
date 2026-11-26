@@ -362,19 +362,15 @@ export function recordCoachAnswer(
 export function getCoachAnswers(
   assignmentId: string,
   assignmentVersion: number,
-  // Z19：页面显式传当前学生，避免同 assignment_ref 跨学生碰撞；老调用不传学生仍兼容。
-  opts: { studentRefId?: string; signal?: AbortSignal } = {},
+  signal?: AbortSignal,
 ): Promise<CoachAnswersReviewResponse> {
   const params = new URLSearchParams({
     assignment_id: assignmentId,
     assignment_version: String(assignmentVersion),
   });
-  if (opts.studentRefId) {
-    params.set("student_ref_id", opts.studentRefId);
-  }
   return request<CoachAnswersReviewResponse>(
     `/api/student-today/coach/answers?${params.toString()}`,
-    { signal: opts.signal },
+    { signal },
   );
 }
 
