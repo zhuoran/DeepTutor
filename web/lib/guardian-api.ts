@@ -142,9 +142,22 @@ export interface CoachAnswerEntry {
   created_at: string;
 }
 
+export interface CoachHintEntry {
+  intervention_id: string;
+  item_ref: CoachRef;
+  content_manifest_sha256: string;
+  hint_version: number;
+  level: number;
+  text: string;
+  trigger: string;
+  at: string;
+}
+
 export interface CoachAnswersReviewResponse {
   assignment_ref: CoachRef;
   answers: CoachAnswerEntry[];
+  hints: CoachHintEntry[];
+  independent_mastery_pending: boolean;
   engineering_simulation: boolean;
 }
 

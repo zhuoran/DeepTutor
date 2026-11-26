@@ -723,6 +723,8 @@ def _learning_surface_for_path(
         ("GET", "/api/student-today/review"),
         ("POST", "/api/student-today/items"),
         ("POST", "/api/student-today/submit"),
+        # Z17: one-layer hint belongs to the same correction flow as /items and /submit.
+        ("POST", "/api/student-today/hint"),
     }:
         return "chat"
     for root, surface in (

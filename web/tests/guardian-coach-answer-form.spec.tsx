@@ -119,6 +119,8 @@ it("submits school original answer from the page and displays confirmed review",
         created_at: "2026-11-25T10:00:00Z",
       },
     ],
+    hints: [],
+    independent_mastery_pending: true,
     engineering_simulation: true,
   });
 
@@ -221,6 +223,8 @@ it("clears previous learner form, results, and ignores stale responses when swit
         created_at: "2026-11-25T10:00:00Z",
       },
     ],
+    hints: [],
+    independent_mastery_pending: true,
     engineering_simulation: true,
   });
 
@@ -279,5 +283,65 @@ it("clears previous learner form, results, and ignores stale responses when swit
   expect(screen.queryByLabelText("School question stem")).toBeNull();
   expect(
     screen.getByText("This learner is not linked to a simulated student."),
+  ).toBeTruthy();
+});
+
+it("shows the learner's saved hint text, level, time, and the pending note", async () => {
+  vi.mocked(listGuardianRelationships).mockResolvedValue([
+    {
+      id: "rel-a",
+      guardian_user_id: "g1",
+      guardian_username: "Coach",
+      learner_user_id: "A",
+      learner_username: "Learner A",
+      permissions: ["assign_materials"],
+    },
+  ]);
+
+  vi.mocked(getCoachTasks).mockResolvedValue({
+    state: "ready",
+    learner_user_id: "A",
+    student_ref: { id: "stu_A", version: 0 },
+    tasks: [
+      {
+        display_index: 1,
+        student_ref: { id: "stu_A", version: 0 },
+        assignment_ref: { id: "asg_1", version: 1 },
+        objective_ref: { id: "obj_1", version: 1 },
+        status: "issued",
+        has_coach_answer: true,
+      },
+    ],
+    engineering_simulation: true,
+  });
+
+  vi.mocked(getCoachAnswers).mockResolvedValue({
+    assignment_ref: { id: "asg_1", version: 1 },
+    answers: [],
+    hints: [
+      {
+        intervention_id: "hint_today_1",
+        item_ref: { id: "pep_g5u_p8_ex2", version: 1 },
+        content_manifest_sha256: "a".repeat(64),
+        hint_version: 1,
+        level: 1,
+        text: "Estimate first, then multiply as integers.",
+        trigger: "student_requested_hint_v1",
+        at: "2026-11-26T10:00:00Z",
+      },
+    ],
+    independent_mastery_pending: true,
+    engineering_simulation: true,
+  });
+
+  render(<GuardianSettingsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: /Learner A/ }));
+
+  await screen.findByText("Hints used by the learner");
+  expect(screen.getByText(/Estimate first, then multiply as integers/)).toBeTruthy();
+  expect(screen.getByText(/Hint \(level 1\)/)).toBeTruthy();
+  expect(screen.getByText(/Used at: 2026-11-26T10:00:00Z/)).toBeTruthy();
+  expect(
+    screen.getByText(/Independent mastery pending: this task is not yet verified as mastered independently./),
   ).toBeTruthy();
 });

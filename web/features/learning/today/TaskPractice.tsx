@@ -6,8 +6,20 @@ import { scopedUrl } from "@/lib/workspace-scope";
 import { apiFetch } from "@/shared/api/client";
 import type { TodayTask } from "./TodayTasks";
 
+type HintEntry = {
+  intervention_id: string;
+  item_ref: { id: string; version: number };
+  content_manifest_sha256: string;
+  hint_version: number;
+  level: number;
+  text: string;
+  trigger: string;
+  at: string;
+};
+
 type Opened = {
   item: { id: string; version: number; stem: string };
+  hints: HintEntry[];
   binding: { content_manifest_sha256: string };
   answer_format: { max_length: number };
 };
@@ -17,6 +29,11 @@ type Attempt = {
   result: string;
   correction_reason?: string | null;
   self_check?: string | null;
+};
+type ReviewBody = {
+  attempts: Attempt[];
+  hints: HintEntry[];
+  independent_mastery_pending: boolean;
 };
 
 const BUTTON = "rounded border px-3 py-1 disabled:opacity-50";
@@ -30,11 +47,13 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
 }) {
   const { t } = useTranslation();
   const [opened, setOpened] = useState<Opened | null>(null);
-  const [history, setHistory] = useState<Attempt[] | null>(null);
+  const [history, setHistory] = useState<ReviewBody | null>(null);
   const [answer, setAnswer] = useState("");
   const [correctionReason, setCorrectionReason] = useState("");
   const [selfCheck, setSelfCheck] = useState("");
   const [result, setResult] = useState<string | null>(null);
+  const [hintText, setHintText] = useState<string | null>(null);
+  const [hintPending, setHintPending] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const pending = useRef<AbortController | null>(null);
@@ -76,6 +95,8 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
     setCorrectionReason("");
     setSelfCheck("");
     setResult(null);
+    // 开题读回已持久保存的提示（重登后可继续订正）；未保存过则不展示任何帮助。
+    setHintText(data.hints.length > 0 ? data.hints[data.hints.length - 1].text : null);
   }, { assignment_ref: task.assignment_ref });
 
   const review = () => {
@@ -83,10 +104,10 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
       assignment_id: task.assignment_ref.id,
       assignment_version: String(task.assignment_ref.version),
     });
-    return request<{ attempts: Attempt[] }>("/api/student-today/review?" + params, data => {
+    return request<ReviewBody>("/api/student-today/review?" + params, data => {
       setOpened(null);
       setResult(null);
-      setHistory(data.attempts);
+      setHistory(data);
     });
   };
 
@@ -106,6 +127,40 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
       attempt_id: submission.current.id,
       ...response,
     });
+  };
+
+  const hint = () => {
+    if (!opened || hintText !== null || hintPending || pending.current) return;
+    setHintPending(true);
+    setError(false);
+    const controller = new AbortController();
+    const { id, version } = opened.item;
+    void apiFetch(scopedUrl("/api/student-today/hint", workspace), {
+      cache: "no-store",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        assignment_ref: task.assignment_ref,
+        item: { id, version },
+        content_manifest_sha256: opened.binding.content_manifest_sha256,
+      }),
+    })
+      .then(response => {
+        if (!response.ok) throw new Error("hint unavailable");
+        return response.json() as Promise<{ hint: HintEntry; duplicate: boolean }>;
+      })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        // 先落盘成功、后展示；请求体不带任何自报内容/时间。
+        setHintText(data.hint.text);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setError(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setHintPending(false);
+      });
   };
 
   const outcome = (value: string) => value === "correct" ? t("Correct")
@@ -130,6 +185,16 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
       {opened && (
         <form className="space-y-2" onSubmit={event => { event.preventDefault(); void submit(); }}>
           <p>{opened.item.stem}</p>
+          {hintText === null ? (
+            <button type="button" className={BUTTON} disabled={busy || hintPending} onClick={hint}>
+              {t("Hint")}
+            </button>
+          ) : (
+            <p role="note">
+              {t("Hint (level {{level}})", { level: 1 })}
+              <span className="whitespace-pre-wrap break-words">{hintText}</span>
+            </p>
+          )}
           <label className="flex flex-wrap items-center gap-2">
             {t("Your answer")}
             <input
@@ -138,7 +203,7 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
               inputMode="decimal"
               maxLength={opened.answer_format.max_length}
               value={answer}
-              disabled={busy || result !== null}
+              disabled={busy}
               onChange={event => setAnswer(event.target.value)}
             />
           </label>
@@ -159,15 +224,31 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
         </form>
       )}
       {history && (
-        <ul className="list-disc space-y-1 pl-5">
-          {history.map(attempt => (
-            <li key={attempt.attempt_id}>
-              {t("Your answer")}: {attempt.answer ?? t("Unknown")} · {outcome(attempt.result)}
-              {attempt.correction_reason && <p>{t("Correction reason")}: <span className="whitespace-pre-wrap break-words">{attempt.correction_reason}</span></p>}
-              {attempt.self_check && <p>{t("Self-check")}: <span className="whitespace-pre-wrap break-words">{attempt.self_check}</span></p>}
-            </li>
-          ))}
-        </ul>
+        <div className="space-y-1">
+          {history.independent_mastery_pending && (
+            <p role="note">{t("Independent mastery pending: this task is not yet verified as mastered independently.")}</p>
+          )}
+          <ul className="list-disc space-y-1 pl-5">
+            {history.attempts.map(attempt => (
+              <li key={attempt.attempt_id}>
+                {t("Your answer")}: {attempt.answer ?? t("Unknown")} · {outcome(attempt.result)}
+                {attempt.correction_reason && <p>{t("Correction reason")}: <span className="whitespace-pre-wrap break-words">{attempt.correction_reason}</span></p>}
+                {attempt.self_check && <p>{t("Self-check")}: <span className="whitespace-pre-wrap break-words">{attempt.self_check}</span></p>}
+              </li>
+            ))}
+          </ul>
+          {history.hints.length > 0 && (
+            <ul className="list-disc space-y-1 pl-5">
+              {history.hints.map(saved => (
+                <li key={saved.intervention_id}>
+                  {t("Hint (level {{level}})", { level: saved.level })}
+                  <span className="whitespace-pre-wrap break-words">{saved.text}</span>
+                  <span> · {saved.at}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
     </div>
   );

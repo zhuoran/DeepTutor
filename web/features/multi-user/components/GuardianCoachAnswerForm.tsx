@@ -8,6 +8,7 @@ import {
   getCoachTasks,
   recordCoachAnswer,
   type CoachAnswerEntry,
+  type CoachHintEntry,
   type CoachTaskItem,
   type RecordCoachAnswerResult,
 } from "@/lib/guardian-api";
@@ -44,6 +45,8 @@ export function GuardianCoachAnswerForm({
   const [submitResult, setSubmitResult] =
     useState<RecordCoachAnswerResult | null>(null);
   const [reviewAnswers, setReviewAnswers] = useState<CoachAnswerEntry[]>([]);
+  const [reviewHints, setReviewHints] = useState<CoachHintEntry[]>([]);
+  const [independentPending, setIndependentPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -63,6 +66,8 @@ export function GuardianCoachAnswerForm({
     setLoadingReview(false);
     setSubmitResult(null);
     setReviewAnswers([]);
+    setReviewHints([]);
+    setIndependentPending(false);
     setError(null);
 
     void getCoachTasks(learnerUserId, controller.signal)
@@ -98,7 +103,9 @@ export function GuardianCoachAnswerForm({
   useEffect(() => {
     reviewAbort.current?.abort();
     setReviewAnswers([]);
-    if (!selectedTask || selectedTask.status === "draft" || !selectedTask.has_coach_answer) {
+    setReviewHints([]);
+    setIndependentPending(false);
+    if (!selectedTask || selectedTask.status === "draft") {
       setLoadingReview(false);
       return;
     }
@@ -116,6 +123,8 @@ export function GuardianCoachAnswerForm({
       .then((res) => {
         if (gen !== requestGen.current || controller.signal.aborted) return;
         setReviewAnswers(res.answers);
+        setReviewHints(res.hints);
+        setIndependentPending(res.independent_mastery_pending);
       })
       .catch((reason: unknown) => {
         if (gen !== requestGen.current || controller.signal.aborted) return;
@@ -137,6 +146,8 @@ export function GuardianCoachAnswerForm({
     setGradingNote("");
     setSubmitResult(null);
     setReviewAnswers([]);
+    setReviewHints([]);
+    setIndependentPending(false);
     setError(null);
   };
 
@@ -312,6 +323,31 @@ export function GuardianCoachAnswerForm({
               <div className="font-medium">
                 {t("Confirmed original answer")}
               </div>
+              {independentPending && (
+                <p className="rounded-md bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-400">
+                  {t("Independent mastery pending: this task is not yet verified as mastered independently.")}
+                </p>
+              )}
+              {reviewHints.length > 0 && (
+                <div className="space-y-1">
+                  <div className="font-medium">
+                    {t("Hints used by the learner")}
+                  </div>
+                  {reviewHints.map((entry) => (
+                    <div key={entry.intervention_id} className="space-y-0.5">
+                      <div>
+                        <span className="text-[var(--muted-foreground)]">
+                          {t("Hint (level {{level}})", { level: entry.level })}:{" "}
+                        </span>
+                        <span className="whitespace-pre-wrap break-words">{entry.text}</span>
+                      </div>
+                      <div className="text-[var(--muted-foreground)]">
+                        {t("Used at")}: {entry.at}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
               {loadingReview ? (
                 <p className="text-[var(--muted-foreground)]">
                   {t("Loading confirmed answer…")}

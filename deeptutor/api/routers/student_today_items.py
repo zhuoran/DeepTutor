@@ -1,4 +1,9 @@
-"""Open, answer and review one numeric item in an isolated student task."""
+"""Open, answer and review one numeric item in an isolated student task.
+
+Z17：在订正流程上点一层提示。提示由服务端固定版本生成（学生不得自报内容/时间），
+先落盘为 intervention_recorded 事件、成功后才返回展示；重登后开题/回看可读回。
+受助任务独立掌握始终待验——受助答对不等于独立掌握。
+"""
 
 from __future__ import annotations
 
@@ -18,8 +23,10 @@ from deeptutor.multi_user.context import get_current_user
 from deeptutor.student_today import ledger_core
 from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
 from deeptutor.student_today.service import (
+    HINT_ID_PREFIX,
     RegistryConfigError,
     load_registry,
+    project_hints,
     resolve_content_snapshot,
 )
 
@@ -32,6 +39,15 @@ _MAX_ANSWER_LENGTH = 32
 _MAX_NOTE_LENGTH = 500
 _NOTE_FIELDS = ("correction_reason", "self_check")
 
+# Z17 固定 v1 工程数值策略提示：仅此一版，不含答案或数值。
+# 版本变更须新增 hint_version 并改投影；真实教学提示接入另批验收。
+HINT_VERSION = 1
+HINT_TRIGGER = "student_requested_hint_v1"
+HINT_TEXT = (
+    "先估计积的大致范围，再按整数乘法计算。想一想两个因数各缩放了多少倍，"
+    "积应怎样缩放？最后用估算检查小数点的位置。"
+)
+
 
 class AssignmentRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -42,6 +58,12 @@ class AssignmentRef(BaseModel):
 class OpenRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assignment_ref: AssignmentRef
+
+
+class HintRequest(OpenRequest):
+    """学生只能声明要提示的题；内容、层级、时间一律服务端生成。"""
+    item: AssignmentRef
+    content_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 def _note(value: str | None) -> str | None:
@@ -151,6 +173,9 @@ def open_item(body: OpenRequest, payload=Depends(require_auth)) -> dict:
         raise _err(503, "ledger_error", "学习台账暂不可用。") from None
     return {
         "item": item,
+        # 开题即读回该任务的持久提示：重登后可继续订正，不依赖客户端缓存。
+        "hints": project_hints(task),
+        "independent_mastery_pending": True,
         "binding": {
             "student_id": student, "assignment_ref": ref,
             "item_ref": {"id": item["id"], "version": item["version"]},
@@ -158,6 +183,84 @@ def open_item(body: OpenRequest, payload=Depends(require_auth)) -> dict:
         },
         "answer_format": {"kind": "numeric", "max_length": _MAX_ANSWER_LENGTH},
         "engineering_simulation": True,
+    }
+
+
+def _hint_content_ref(item_ref: dict, content_sha: str) -> str:
+    return ledger_core.canonical({
+        "item_ref": item_ref, "content_manifest_sha256": content_sha, "hint_version": HINT_VERSION,
+    })
+
+
+@router.post("/student-today/hint")
+def request_hint(body: HintRequest, payload=Depends(require_auth)) -> dict:
+    """先落盘、后展示：提示未持久保存成功前不向学生返回任何文本。"""
+    student = _student(payload)
+    ref = body.assignment_ref.model_dump()
+    item_ref = body.item.model_dump()
+    try:
+        # 与提交同一写锁：重放→任务/内容/绑定校验→幂等→落事件，任一步失败整体回滚。
+        with ledger_core.connection(_db_path(), write=True) as db:
+            tasks, _ = ledger_core.replay(db)
+            task = _task(tasks, student, ref)
+            item, content_sha, _ = _open_numeric_item(task)
+            if item_ref != {"id": item["id"], "version": item["version"]} \
+                    or body.content_manifest_sha256 != content_sha:
+                raise _err(409, "stale_item", "题目版本已变化，请重新打开任务。")
+            if not task["attempts"]:
+                raise _err(409, "hint_requires_attempt", "请先提交一次自己的作答，再使用提示。")
+            content_ref = _hint_content_ref(item_ref, content_sha)
+            existing = next(
+                (iid for iid, p in task["interventions"].items()
+                 if iid.startswith(HINT_ID_PREFIX) and p["content_ref"] == content_ref),
+                None,
+            )
+            if existing is not None:
+                saved = next(p for p in task["interventions"].values() if p["intervention_id"] == existing)
+                return {
+                    "hint": _hint_projection(saved),
+                    "duplicate": True,
+                    "independent_mastery_pending": True,
+                    "engineering_simulation": True,
+                }
+            now = datetime.now(timezone.utc).isoformat()
+            intervention_id = "hint_today_" + uuid4().hex
+            event = {
+                "schema_version": 1, "event_id": "ev_today_" + uuid4().hex,
+                "student_id": student, "assignment_ref": ref, "at": now,
+                "actor": {"kind": "student", "id": student},
+                "event_type": "intervention_recorded",
+                "payload": {
+                    "started_at": now, "ended_at": now,
+                    "intervention_id": intervention_id, "attempt_id": None,
+                    "kind": "strategy", "trigger": HINT_TRIGGER,
+                    "content_ref": content_ref, "next_action": HINT_TEXT,
+                },
+            }
+            ledger_core.apply(tasks, event)
+            db.execute("INSERT INTO events(event_id, payload) VALUES (?, ?)",
+                       (event["event_id"], ledger_core.canonical(event)))
+            return {
+                "hint": _hint_projection(task["interventions"][intervention_id]),
+                "duplicate": False,
+                "independent_mastery_pending": True,
+                "engineering_simulation": True,
+            }
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "提示未能保存，请重试。") from None
+
+
+def _hint_projection(payload: dict) -> dict:
+    content = ledger_core.load_json(payload["content_ref"])
+    return {
+        "intervention_id": payload["intervention_id"],
+        "item_ref": content["item_ref"],
+        "content_manifest_sha256": content["content_manifest_sha256"],
+        "hint_version": content["hint_version"],
+        "level": content["hint_version"],  # 一层提示：level 与版本同为 1，勿把 kind 当层级
+        "text": payload["next_action"],
+        "trigger": payload["trigger"],
+        "at": payload["ended_at"],
     }
 
 
@@ -263,5 +366,9 @@ def review(
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "作答记录暂不可用。") from None
     return {
-        "assignment_ref": ref, "status": task["status"], "attempts": attempts, "engineering_simulation": True,
+        "assignment_ref": ref, "status": task["status"], "attempts": attempts,
+        "hints": project_hints(task),
+        # 无提示记录不构成独立证据：工程任务独立掌握始终待验（受助答对≠独立掌握）。
+        "independent_mastery_pending": True,
+        "engineering_simulation": True,
     }

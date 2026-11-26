@@ -6690,7 +6690,6 @@
   "This learner is not linked to a simulated student.": "该学生暂未绑定模拟学生身份。",
   "No draft or confirmed tasks for this learner.": "该学生暂无草稿或已确认原答的任务。",
   "Simulated task": "模拟任务",
-  "Draft": "草稿",
   "School question stem": "校内题面",
   "Original answer": "校内原答",
   "Grading note (optional)": "批阅说明（可选）",
@@ -6699,5 +6698,9 @@
   "Original answer confirmed and draft task issued.": "已确认校内原答并完成草稿下发。",
   "Confirmed original answer": "已确认的校内原答",
   "Loading confirmed answer…": "正在加载已确认原答…",
-  "No confirmed original answer found for this task.": "该任务暂无已确认的校内原答记录。"
+  "No confirmed original answer found for this task.": "该任务暂无已确认的校内原答记录。",
+  "Hint (level {{level}})": "提示（第 {{level}} 层）",
+  "Hints used by the learner": "学生使用过的提示",
+  "Used at": "使用时间",
+  "Independent mastery pending: this task is not yet verified as mastered independently.": "独立掌握待验：该任务尚未验证为独立掌握。"
 }

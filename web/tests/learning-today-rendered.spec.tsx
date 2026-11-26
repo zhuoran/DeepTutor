@@ -23,7 +23,7 @@ beforeEach(() => {
     expect(init?.cache).toBe('no-store')
     expect(init?.credentials).toBe('include')
     if (url.pathname === '/api/auth/status') return Response.json(status(actor))
-    expect(url.pathname).toMatch(/^\/api\/student-today\/(tasks|items|submit|review)$/)
+    expect(url.pathname).toMatch(/^\/api\/student-today\/(tasks|items|submit|review|hint)$/)
     return respond(url, init)
   })
   vi.stubGlobal('fetch', fetcher)
@@ -56,13 +56,13 @@ describe('学习任务实际组件', () => {
     respond = async (url, init) => {
       switch (url.pathname) {
         case '/api/student-today/items':
-          return Response.json({ item: { id: 'item', version: 1, stem: '小数乘法' }, binding: { content_manifest_sha256: 'hash' }, answer_format: { max_length: 32 } })
+          return Response.json({ item: { id: 'item', version: 1, stem: '小数乘法' }, hints: [], binding: { content_manifest_sha256: 'hash' }, answer_format: { max_length: 32 } })
         case '/api/student-today/submit':
           expect(JSON.parse(String(init?.body))).toMatchObject({ answer: '1.92', ...notes })
           submitted = true
           return Response.json({ result: 'correct', attempt_count: 1 })
         case '/api/student-today/review':
-          return Response.json({ attempts: [{ attempt_id: 'one', answer: '1.92', result: 'correct', ...notes }] })
+          return Response.json({ attempts: [{ attempt_id: 'one', answer: '1.92', result: 'correct', ...notes }], hints: [], independent_mastery_pending: true })
         default: {
           const display = body(submitted ? 1 : 0)
           return Response.json({ ...display, tasks: [{ ...display.tasks[0], content_state: 'ready', can_answer: true }] })

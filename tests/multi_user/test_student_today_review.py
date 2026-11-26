@@ -68,7 +68,10 @@ def test_module_auth_errors_have_private_headers(module_case):
         assert {'authorization', 'cookie'} <= set(v.strip().lower() for v in response.headers.get('vary', '').split(','))
 
 
-@pytest.mark.parametrize('method,subpath,expected', [('POST', 'items', 409), ('POST', 'submit', 409), ('GET', 'review', 200)])
+@pytest.mark.parametrize('method,subpath,expected', [
+    ('POST', 'items', 409), ('POST', 'submit', 409),
+    ('POST', 'hint', 409), ('GET', 'review', 200),
+])
 def test_module_task_actions_require_chat_surface(module_case, method, subpath, expected):
     client, headers = module_case
     for learner, expected_status in [('alice', expected), ('bob', 403)]:
@@ -79,6 +82,9 @@ def test_module_task_actions_require_chat_surface(module_case, method, subpath, 
         if subpath == 'submit':
             values['json'].update(item={'id': 'eng_item', 'version': 1}, answer='1',
                                   attempt_id='eng_attempt', content_manifest_sha256='0' * 64)
+        if subpath == 'hint':
+            values['json'].update(item={'id': 'eng_item', 'version': 1},
+                                  content_manifest_sha256='0' * 64)
         response = client.request(method, f'/api/student-today/{subpath}', headers=headers[learner], **values)
         assert response.status_code == expected_status, response.text
         if learner == 'alice' and expected == 409:

@@ -29,6 +29,7 @@ from deeptutor.multi_user.context import get_current_user
 from deeptutor.multi_user.guardians import guardian_can_access
 from deeptutor.student_today import ledger_core
 from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
+from deeptutor.student_today.service import project_hints
 
 router = APIRouter(route_class=PrivateTaskRoute)
 
@@ -269,4 +270,11 @@ def coach_review(
                                 "created_at": created_at, "assignment_ref": ref})
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "回看暂不可用。") from None
-    return {"assignment_ref": ref, "answers": answers, "engineering_simulation": True}
+    # Z17：授权教练回看学生何时用了什么帮助（文本/层级/时间）；原答与提示同页共存。
+    return {
+        "assignment_ref": ref, "answers": answers,
+        "hints": project_hints(task),
+        # 受助答对不等于独立掌握；无提示记录也不是独立证据：待验恒真。
+        "independent_mastery_pending": True,
+        "engineering_simulation": True,
+    }

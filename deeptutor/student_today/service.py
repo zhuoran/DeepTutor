@@ -15,7 +15,6 @@ import csv
 import hashlib
 import io
 import json
-import os
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
@@ -29,6 +28,32 @@ class RegistryConfigError(Exception):
 
 class LedgerReadError(Exception):
     """台账缺失/损坏/校验失败 —— 503。"""
+
+
+# Z17 学生自点提示的干预 ID 专用前缀：与教练跟进（intervention_count）区分，
+# 页面上的“教练跟进次数”不把学生自点提示计入。
+HINT_ID_PREFIX = "hint_today_"
+
+
+def project_hints(task: dict) -> list[dict]:
+    """从台账任务投影已持久保存的提示（学生/教练回看共用；只读派生，无第二存储）。"""
+    hints = []
+    for intervention_id, payload in task.get("interventions", {}).items():
+        if not intervention_id.startswith(HINT_ID_PREFIX):
+            continue
+        content = ledger_core.load_json(payload["content_ref"])
+        hints.append({
+            "intervention_id": intervention_id,
+            "item_ref": content["item_ref"],
+            "content_manifest_sha256": content["content_manifest_sha256"],
+            "hint_version": content["hint_version"],
+            "level": content["hint_version"],  # 一层提示：level 与版本同为 1，勿把 kind 当层级
+            "text": payload["next_action"],
+            "trigger": payload["trigger"],
+            "at": payload["ended_at"],
+        })
+    hints.sort(key=lambda hint: hint["at"])
+    return hints
 
 
 _VISIBLE_STATUSES = ("issued", "in_progress", "awaiting_check", "needs_support", "paused")
@@ -246,7 +271,10 @@ def read_student_tasks(db_path: str | None, student_id: str) -> list[dict]:
             "status": task["status"],
             "paused": task["status"] == "paused",
             "attempt_count": len(task.get("attempts", {})),
-            "intervention_count": len(task.get("interventions", {})),
+            # 教练跟进语义：学生自点提示（hint_today_ 前缀）不计入。
+            "intervention_count": len([
+                iid for iid in task.get("interventions", {}) if not iid.startswith(HINT_ID_PREFIX)
+            ]),
             "_task_digest": task["task_digest"],
             "_content_refs": list(definition.get("learning_content_refs", [])),
             "_objective_ref": dict(definition["objective_ref"]),

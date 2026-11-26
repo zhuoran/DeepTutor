@@ -1,5 +1,5 @@
 {
-  "fingerprint": "7e58a25c1baea76c418253d3b99ec32f4cc70cfa5838b473e6ce68376683777d",
+  "fingerprint": "6db3c2c5665a7151609ecdf6022577512ca6457f8566230cf4cb7cdf0bd087d3",
   "routers": {
     "deeptutor.api.routers.auth:router": [
       {
@@ -1504,6 +1504,14 @@
       {
         "path": "/student-today/items",
         "name": "open_item",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/student-today/hint",
+        "name": "request_hint",
         "kind": "http",
         "methods": [
           "POST"
