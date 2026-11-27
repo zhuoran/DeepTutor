@@ -65,6 +65,10 @@ function RetestPanel({
 }) {
   const { t, i18n } = useTranslation();
   const gen = useRef(0);
+  // 列表刷新独立计数：refreshList 不再递增面板代际 gen，否则 arrange/decide
+  // 成功回调里的 refreshList 会让 finally 的代际校验失败，arranging/deciding
+  // 无法归零，同页后续安排/判定永久卡死。
+  const listGen = useRef(0);
   const listAbort = useRef<AbortController | null>(null);
   const scanAbort = useRef<AbortController | null>(null);
   const arrangeAbort = useRef<AbortController | null>(null);
@@ -94,18 +98,18 @@ function RetestPanel({
   const anchorKey = `${anchorRef.id}@${anchorRef.version}`;
 
   const refreshList = useCallback(() => {
-    const current = ++gen.current;
+    const current = ++listGen.current;
     listAbort.current?.abort();
     const controller = new AbortController();
     listAbort.current = controller;
     void listRetests(learnerUserId, controller.signal)
       .then((res) => {
-        if (current !== gen.current) return;
+        if (current !== listGen.current) return;
         setRetests(res.retests);
         setListError(null);
       })
       .catch((reason: unknown) => {
-        if (current !== gen.current || controller.signal.aborted) return;
+        if (current !== listGen.current || controller.signal.aborted) return;
         setListError((reason as Error).message);
       });
   }, [learnerUserId]);
@@ -128,6 +132,11 @@ function RetestPanel({
     setNextCheckAt("");
     setDecisionError(null);
     setDecisionOk(null);
+    // 在途标志一并复位：中断路径的 finally 会因 aborted 跳过，不复位会
+    // 把 arranging/deciding/scanning 泄漏到切换后的新锚定任务上。
+    setScanning(false);
+    setArranging(false);
+    setDeciding(false);
     return () => {
       gen.current += 1;
       listAbort.current?.abort();
@@ -391,18 +400,19 @@ function RetestPanel({
                     {arrangeError}
                   </p>
                 )}
-                {arrangeOk && (
-                  <p className="rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-700 dark:text-emerald-400">
-                    {t(
-                      "Retest arranged. The learner can answer it from their task list after the due time.",
-                    )}
-                  </p>
-                )}
               </div>
             )}
           </div>
         )}
       </div>
+
+      {arrangeOk && (
+        <p className="rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-700 dark:text-emerald-400">
+          {t(
+            "Retest arranged. The learner can answer it from their task list after the due time.",
+          )}
+        </p>
+      )}
 
       {listError ? (
         <p className="text-[var(--muted-foreground)]">

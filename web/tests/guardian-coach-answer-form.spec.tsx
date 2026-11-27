@@ -74,7 +74,13 @@ beforeEach(() => {
     engineering_simulation: true,
   });
   // Z20：复测列表默认空负载，未显式 mock 的用例中面板照常渲染
-  vi.mocked(listRetests).mockResolvedValue({ retests: [] });
+  vi.mocked(listRetests).mockResolvedValue({
+    state: "empty",
+    learner_user_id: "u_a",
+    student_ref: { id: "stu_A", version: 0 },
+    retests: [],
+    engineering_simulation: true,
+  });
 });
 
 it("only shows coach answer form when relationship has assign_materials", async () => {
