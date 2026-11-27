@@ -379,7 +379,7 @@ export function GuardianCoachAnswerForm({
               <div className="font-medium">
                 {t("Confirmed original answer")}
               </div>
-              {independentPending && (
+              {(independentPending || Boolean(evidence?.independent_mastery_pending)) && (
                 <p className="rounded-md bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-400">
                   {t("Independent mastery pending: this task is not yet verified as mastered independently.")}
                 </p>
