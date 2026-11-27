@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import {
   arrangeRetest,
+  coachRecognitionCropUrl,
   decideRetest,
   getCoachAnswers,
   getCoachEvidence,
@@ -22,6 +23,7 @@ import {
   type RetestRow,
 } from "@/lib/guardian-api";
 import { formatDate, type Language } from "@/lib/datetime";
+import { PhotoIntakePanel } from "@/features/multi-user/components/PhotoIntakePanel";
 
 interface Props {
   learnerUserId: string;
@@ -701,6 +703,8 @@ export function GuardianCoachAnswerForm({
   const [stem, setStem] = useState("");
   const [answer, setAnswer] = useState("");
   const [gradingNote, setGradingNote] = useState("");
+  // Z21：照片识别草稿回链 id；确认原答时随既有事务写入，手录保持 null。
+  const [recognitionId, setRecognitionId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [loadingReview, setLoadingReview] = useState(false);
   const [submitResult, setSubmitResult] =
@@ -733,6 +737,7 @@ export function GuardianCoachAnswerForm({
     setStem("");
     setAnswer("");
     setGradingNote("");
+    setRecognitionId(null);
     setSubmitting(false);
     setLoadingReview(false);
     setSubmitResult(null);
@@ -858,6 +863,7 @@ export function GuardianCoachAnswerForm({
     setStem("");
     setAnswer("");
     setGradingNote("");
+    setRecognitionId(null);
     setSubmitResult(null);
     setReviewAnswers([]);
     setReviewHints([]);
@@ -865,6 +871,21 @@ export function GuardianCoachAnswerForm({
     setEvidence(null);
     setLoadingEvidence(false);
     setEvidenceError(null);
+    setError(null);
+  };
+
+  // Z21：照片识别草稿填入表单供教练更正；recognition_id 随确认事务回链。
+  const handlePhotoDraft = (draft: {
+    stem: string;
+    answer: string;
+    grading_note: string;
+    recognition_id: string;
+  }) => {
+    setStem(draft.stem);
+    setAnswer(draft.answer);
+    setGradingNote(draft.grading_note);
+    setRecognitionId(draft.recognition_id);
+    setSubmitResult(null);
     setError(null);
   };
 
@@ -893,6 +914,7 @@ export function GuardianCoachAnswerForm({
           stem: trimmedStem,
           answer: trimmedAnswer,
           grading_note: trimmedNote,
+          recognition_id: recognitionId,
         },
         controller.signal,
       );
@@ -973,6 +995,11 @@ export function GuardianCoachAnswerForm({
 
           {selectedTask && selectedTask.status === "draft" && (
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
+              {/* Z21：照片识别入口与草稿对照；填入草稿只预填字段，确认仍由下方表单显式提交。 */}
+              <PhotoIntakePanel
+                learnerUserId={learnerUserId}
+                onDraft={handlePhotoDraft}
+              />
               <label className="block text-xs">
                 <span className="mb-1 block text-[var(--muted-foreground)]">
                   {t("School question stem")}
@@ -1096,6 +1123,20 @@ export function GuardianCoachAnswerForm({
                           {t("Grading note (optional)")}:{" "}
                         </span>
                         <span>{entry.grading_note}</span>
+                      </div>
+                    )}
+                    {entry.recognition && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--border)] p-1.5">
+                        <span className="rounded-md bg-[var(--muted)] px-1.5 py-0.5">
+                          {t("From photo recognition")}
+                        </span>
+                        <img
+                          src={coachRecognitionCropUrl(
+                            entry.recognition.recognition_id,
+                          )}
+                          alt={t("Selected question crop")}
+                          className="block h-20 w-auto rounded-md border border-[var(--border)]"
+                        />
                       </div>
                     )}
                   </div>

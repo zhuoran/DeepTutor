@@ -22,17 +22,20 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Path as _PathParam, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from deeptutor.api.routers.auth import require_auth
 from deeptutor.api.routers.student_today import PrivateTaskRoute, _err
 from deeptutor.multi_user.context import get_current_user
 from deeptutor.multi_user.guardians import guardian_can_access
-from deeptutor.student_today import ledger_core
+from deeptutor.student_today import ledger_core, photo_intake
 from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
+from deeptutor.student_today.photo_intake import PhotoIntakeError
 from deeptutor.student_today.service import (
     COACH_ANSWERS_TABLE as _TABLE,
     RegistryConfigError,
@@ -42,6 +45,7 @@ from deeptutor.student_today.service import (
     coach_answer_row as _confirmed_row,
     coach_retest_list,
     load_registry,
+    no_store_headers,
     objective_next_step,
     objective_retest_state,
     objective_task_evidence,
@@ -72,6 +76,24 @@ class AnswerRecord(BaseModel):
     stem: str = Field(min_length=1, max_length=_MAX_TEXT)
     answer: str = Field(min_length=1, max_length=128)
     grading_note: str = Field(default="", max_length=_MAX_TEXT)
+    # Z21：教练从照片识别草稿确认录入时回链（手录路径不带，保持既有行为）。
+    recognition_id: str | None = Field(default=None, pattern=_ID)
+
+
+class PhotoUploadRequest(BaseModel):
+    """Z21 上传：只收请求体 base64（服务端从不按路径/URL 读本机或远程文件）。"""
+    model_config = ConfigDict(extra="forbid")
+    learner_user_id: str = Field(min_length=1, max_length=128)
+    image_b64: str = Field(min_length=1)
+
+
+class RecognitionRequest(BaseModel):
+    """Z21 框选识别：只带已上传照片的 photo_id 与归一化选区，裁剪由服务端计算。"""
+    model_config = ConfigDict(extra="forbid")
+    learner_user_id: str = Field(min_length=1, max_length=128)
+    photo_id: str = Field(pattern=_ID)
+    # 选区形态宽松放行，统一由 photo_intake.validate_rect 校验（400 rect_invalid）
+    rect: list[Any] = Field(min_length=1, max_length=16)
 
 
 class RetestArrangeRequest(BaseModel):
@@ -136,6 +158,10 @@ def _db_path() -> Path:
     if not path or not Path(path).is_file():
         raise _err(503, "ledger_error", "学习台账暂不可用。")
     return Path(path)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _ensure_table(db) -> None:
@@ -246,6 +272,11 @@ def record_answer(body: AnswerRecord, payload=Depends(require_auth)) -> dict:
                     raise _err(409, "task_not_draft", "任务已下发，不能再次确认。")
                 answer_ref = original["answer_ref"]
                 sha = original["answer_sha256"]
+                # 重试同内容确认：识别回链幂等放行（同一原答），链到别条则 409。
+                if body.recognition_id:
+                    photo_intake.link_recognition(
+                        db, student, body.recognition_id, answer_ref, coach_id, now_iso()
+                    )
                 duplicate = True
             else:
                 _ensure_table(db)
@@ -277,6 +308,11 @@ def record_answer(body: AnswerRecord, payload=Depends(require_auth)) -> dict:
                 db.execute("INSERT INTO events(event_id, payload) VALUES (?, ?)",
                            (event["event_id"], ledger_core.canonical(event)))
                 _issue_draft_task(db, tasks, student, ref, now, coach_id)
+                # Z21 确认回链与原答行/事件/下发同一事务：失败整体回滚，无半条记录。
+                if body.recognition_id:
+                    photo_intake.link_recognition(
+                        db, student, body.recognition_id, answer_ref, coach_id, now
+                    )
                 duplicate = False
             return {
                 "answer_ref": answer_ref, "answer_sha256": sha,
@@ -285,6 +321,8 @@ def record_answer(body: AnswerRecord, payload=Depends(require_auth)) -> dict:
             }
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "原答未能保存，请重试。") from None
+    except PhotoIntakeError as exc:
+        raise _err(exc.status, exc.code, exc.message) from None
     except HTTPException:
         raise  # 业务拒绝（403/404/409）原样放行
     except Exception:  # 中途失败：事务已由连接上下文回滚，无半条记录
@@ -311,7 +349,11 @@ def coach_review(
             if evidence is not None and task["status"] != "draft":
                 stem, answer, grading_note, _, created_at = _confirmed_row(db, student, evidence)
                 answers.append({**evidence, "stem": stem, "answer": answer, "grading_note": grading_note,
-                                "created_at": created_at, "assignment_ref": ref})
+                                "created_at": created_at, "assignment_ref": ref,
+                                # Z21：已确认原答回看时一并回看照片识别链（无链=None）。
+                                "recognition": photo_intake.recognition_for_answer(
+                                    db, student, evidence["answer_ref"]
+                                )})
             objective_ref = (task.get("definition") or {}).get("objective_ref")
             retest_state = (
                 objective_retest_state(db, student, objective_ref)
@@ -514,3 +556,135 @@ def coach_retest_evidence(
     if found is None:
         raise _err(404, "retest_not_found", "复测记录不存在或不属于该学生。")
     return {**found, "engineering_simulation": True}
+
+
+# ---------------------------------------------------------------------------
+# Z21 教练照片识别与人工确认：识别只产草稿，确认沿既有 /coach/answers 事务。
+# 照片/选区/识别原稿按学生隔离；客户端 canvas 只做预览，裁剪由服务端计算。
+# ---------------------------------------------------------------------------
+
+
+@router.post("/student-today/coach/photo-intake/photos")
+def upload_photo(body: PhotoUploadRequest, payload=Depends(require_auth)) -> dict:
+    """上传作业照片原图：magic bytes 验真实类型、≤8MB；只收请求体 base64。"""
+    coach_id = _coach(payload)
+    student_id = _learner_student(coach_id, body.learner_user_id)
+    try:
+        data, mime = photo_intake.decode_image_b64(
+            body.image_b64, photo_intake.MAX_ORIGINAL_BYTES, "原图"
+        )
+    except PhotoIntakeError as exc:
+        raise _err(exc.status, exc.code, exc.message) from None
+    try:
+        photo = photo_intake.save_photo(_db_path(), student_id, data, mime)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "照片未能保存，请重试。") from None
+    except Exception:
+        raise _err(500, "internal_error", "照片未能保存，请重试。") from None
+    return {
+        "photo": photo,
+        "learner_user_id": body.learner_user_id,
+        "student_ref": {"id": student_id, "version": 0},
+        "engineering_simulation": True,
+    }
+
+
+@router.post("/student-today/coach/photo-intake/recognitions")
+async def recognize_photo(body: RecognitionRequest, payload=Depends(require_auth)) -> dict:
+    """框选一道题并识别：服务端从已保存原图按 rect 实际裁剪后送视觉调用。
+
+    识别失败也返回 200 + status=failed + error_code（failed 行与裁剪图已
+    落库，照片资料保留），供前端明示补录/补拍/重试/手录。
+    """
+    coach_id = _coach(payload)
+    student_id = _learner_student(coach_id, body.learner_user_id)
+    try:
+        result = await photo_intake.run_recognition(
+            _db_path(), student_id, body.photo_id, body.rect
+        )
+    except PhotoIntakeError as exc:
+        raise _err(exc.status, exc.code, exc.message) from None
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "识别结果未能保存，请重试。") from None
+    except Exception:
+        raise _err(500, "internal_error", "识别未完成，请重试。") from None
+    error_code = result["error_code"]
+    return {
+        "status": result["status"],
+        "error_code": error_code,
+        "message": {
+            "vision_unavailable": "当前未配置支持视觉的模型：可直接手录，或在设置里配置视觉模型后重试。",
+            "vision_timeout": "识别超时：请重试，或直接手录。",
+            "vision_bad_output": "识别结果无法解析：请重试（可框得更大些），或直接手录。",
+            "vision_error": "识别服务暂时不可用：请重试，或直接手录。",
+        }.get(error_code, "识别完成，请核对草稿后确认。"),
+        "recognition": result["recognition"],
+        "learner_user_id": body.learner_user_id,
+        "student_ref": {"id": student_id, "version": 0},
+        "engineering_simulation": True,
+    }
+
+
+@router.get("/student-today/coach/photo-intake/photos")
+def coach_photos(
+    learner_user_id: str = Query(min_length=1, max_length=128),
+    payload=Depends(require_auth),
+) -> dict:
+    """照片工作台回看：该学生全部照片与识别记录（draft/failed/confirmed），重登后续看。"""
+    coach_id = _coach(payload)
+    student_id = _learner_student(coach_id, learner_user_id)
+    try:
+        photos = photo_intake.list_student_photos(_db_path(), student_id)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "照片列表暂不可用。") from None
+    return {
+        "state": "ready" if photos else "empty",
+        "learner_user_id": learner_user_id,
+        "student_ref": {"id": student_id, "version": 0},
+        "photos": photos,
+        "engineering_simulation": True,
+    }
+
+
+@router.get("/student-today/coach/photo-intake/photos/{photo_id}/file")
+def coach_photo_file(
+    photo_id: str = _PathParam(pattern=_ID),
+    payload=Depends(require_auth),
+) -> FileResponse:
+    """原图私读：仅负责该学生的授权教练可取；inline 展示，no-store 不留共享缓存。"""
+    coach_id = _coach(payload)
+    db_path = _db_path()
+    try:
+        photo = photo_intake.get_photo_row(db_path, photo_id)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "照片暂不可用。") from None
+    if photo is None:
+        raise _err(404, "photo_not_found", "照片不存在。")
+    _guard_student(coach_id, photo["student_id"])
+    return FileResponse(
+        photo_intake.photo_root(db_path) / f"{photo_id}.bin",
+        media_type=photo["mime"],
+        headers=no_store_headers(),
+    )
+
+
+@router.get("/student-today/coach/photo-intake/recognitions/{recognition_id}/crop")
+def coach_recognition_crop(
+    recognition_id: str = _PathParam(pattern=_ID),
+    payload=Depends(require_auth),
+) -> FileResponse:
+    """服务端裁剪图回看：与送视觉调用的像素一致，供人工对照核验。"""
+    coach_id = _coach(payload)
+    db_path = _db_path()
+    try:
+        row = photo_intake.get_recognition_row(db_path, recognition_id)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "选区暂不可用。") from None
+    if row is None:
+        raise _err(404, "recognition_not_found", "识别记录不存在。")
+    _guard_student(coach_id, row["student_id"])
+    return FileResponse(
+        photo_intake.photo_root(db_path) / f"{recognition_id}_crop.bin",
+        media_type=row["crop_mime"],
+        headers=no_store_headers(),
+    )

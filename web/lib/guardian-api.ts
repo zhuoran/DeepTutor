@@ -121,6 +121,8 @@ export interface RecordCoachAnswerPayload {
   stem: string;
   answer: string;
   grading_note: string;
+  // Z21：从照片识别草稿确认时回链；手录路径不带或为 null。
+  recognition_id?: string | null;
 }
 
 export interface RecordCoachAnswerResult {
@@ -140,6 +142,8 @@ export interface CoachAnswerEntry {
   answer: string;
   grading_note: string;
   created_at: string;
+  // Z21：该原答来源的照片识别行（服务端回链投影，手录为 null）。
+  recognition?: CoachRecognitionRow | null;
 }
 
 export interface CoachHintEntry {
@@ -579,5 +583,126 @@ export function decideRetest(
       body: JSON.stringify(payload),
       signal,
     },
+  );
+}
+
+// Z21 教练照片识别：上传作业照片（base64 请求体）、框选一道题识别、照片/识别记录回看。
+// 识别只出草稿，不确认错因、不下发；确认仍走既有 recordCoachAnswer 事务。
+export interface CoachRecognitionFlags {
+  low_confidence?: boolean;
+  answer_unclear?: boolean;
+  missing_student_work?: boolean;
+  notes?: string;
+}
+
+export interface CoachRecognitionRow {
+  recognition_id: string;
+  photo_id: string;
+  student_id: string;
+  crop_mime: string;
+  rect: number[];
+  status: "draft" | "failed" | "confirmed";
+  stem_draft: string | null;
+  answer_draft: string | null;
+  grading_note_draft: string | null;
+  flags: CoachRecognitionFlags | null;
+  created_at: string;
+  confirmed_at: string | null;
+  confirmed_by: string | null;
+  linked_answer_ref: string | null;
+}
+
+export interface CoachPhotoRow {
+  photo_id: string;
+  student_id: string;
+  mime: string;
+  size_bytes: number;
+  created_at: string;
+  recognitions: CoachRecognitionRow[];
+}
+
+export interface CoachPhotoUploadResponse {
+  photo: Omit<CoachPhotoRow, "recognitions"> & { content_sha256: string };
+  learner_user_id: string;
+  student_ref: CoachRef;
+  engineering_simulation: boolean;
+}
+
+export interface CoachRecognizeResponse {
+  // confirmed 仅出现在照片工作台回看已确认行时（只读对照，不可再填入）。
+  status: "draft" | "failed" | "confirmed";
+  error_code: string | null;
+  message: string;
+  recognition: CoachRecognitionRow;
+  learner_user_id: string;
+  student_ref: CoachRef;
+  engineering_simulation: boolean;
+}
+
+export interface CoachPhotosResponse {
+  state: "ready" | "empty";
+  learner_user_id: string;
+  student_ref: CoachRef;
+  photos: CoachPhotoRow[];
+  engineering_simulation: boolean;
+}
+
+export function uploadCoachPhoto(
+  learnerUserId: string,
+  imageB64: string,
+  signal?: AbortSignal,
+): Promise<CoachPhotoUploadResponse> {
+  return request<CoachPhotoUploadResponse>(
+    "/api/student-today/coach/photo-intake/photos",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ learner_user_id: learnerUserId, image_b64: imageB64 }),
+      signal,
+    },
+  );
+}
+
+export function recognizeCoachPhoto(
+  learnerUserId: string,
+  photoId: string,
+  rect: number[],
+  signal?: AbortSignal,
+): Promise<CoachRecognizeResponse> {
+  return request<CoachRecognizeResponse>(
+    "/api/student-today/coach/photo-intake/recognitions",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        learner_user_id: learnerUserId,
+        photo_id: photoId,
+        rect,
+      }),
+      signal,
+    },
+  );
+}
+
+export function listCoachPhotos(
+  learnerUserId: string,
+  signal?: AbortSignal,
+): Promise<CoachPhotosResponse> {
+  return request<CoachPhotosResponse>(
+    `/api/student-today/coach/photo-intake/photos?learner_user_id=${encodeURIComponent(learnerUserId)}`,
+    { signal },
+  );
+}
+
+// 原图/服务端裁剪图私读走同源 cookie 认证，直接作为 <img src>。
+export function coachPhotoFileUrl(photoId: string): string {
+  return apiUrl(
+    `/api/student-today/coach/photo-intake/photos/${encodeURIComponent(photoId)}/file`,
+  );
+}
+
+export function coachRecognitionCropUrl(recognitionId: string): string {
+  return apiUrl(
+    `/api/student-today/coach/photo-intake/recognitions/${encodeURIComponent(recognitionId)}/crop`,
   );
 }
