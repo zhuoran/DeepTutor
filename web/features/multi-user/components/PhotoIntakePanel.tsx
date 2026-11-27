@@ -250,7 +250,9 @@ export function PhotoIntakePanel({
       if (genNow !== gen.current) return;
       setRecognizeError((reason as Error).message);
     } finally {
-      if (genNow === gen.current) setRecognizing(false);
+      // recognizing 是纯 UI 状态，必须无条件复位：refreshPhotos() 会自增 gen，
+      // 若沿用 gen 守卫，成功路径的按钮会永久停留在「Recognizing…」不可重试。
+      setRecognizing(false);
     }
   };
 
