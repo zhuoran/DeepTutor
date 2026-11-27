@@ -119,9 +119,9 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
   const submit = () => {
     if (!opened || !answer.trim() || pending.current) return;
     if (isRetest && !reasoning.trim()) return;
-    // 复测只交算理（服务端强制 correction_reason=self_check=None）；学练交订正/自检。
+    // 复测提交算理（必填）与自检（选填），服务端仅置空 correction_reason；学练提交订正/自检。
     const response = isRetest
-      ? { answer, reasoning: reasoning.trim() || null }
+      ? { answer, reasoning: reasoning.trim() || null, self_check: selfCheck.trim() || null }
       : { answer, correction_reason: correctionReason.trim() || null, self_check: selfCheck.trim() || null };
     const payload = JSON.stringify(response);
     if (submission.current?.payload !== payload) submission.current = { payload, id: crypto.randomUUID() };
@@ -205,11 +205,18 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
             />
           </label>
           {isRetest ? (
-            <label className="block">
-              {t("Explain your reasoning (required)")}
-              <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={reasoning}
-                disabled={busy || result !== null} onChange={event => setReasoning(event.target.value)} />
-            </label>
+            <>
+              <label className="block">
+                {t("Explain your reasoning (required)")}
+                <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={reasoning}
+                  disabled={busy || result !== null} onChange={event => setReasoning(event.target.value)} />
+              </label>
+              <label className="block">
+                {t("Self-check (optional)")}
+                <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={selfCheck}
+                  disabled={busy || result !== null} onChange={event => setSelfCheck(event.target.value)} />
+              </label>
+            </>
           ) : (
             <>
               <label className="block">

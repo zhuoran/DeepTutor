@@ -37,21 +37,18 @@ from deeptutor.student_today.service import (
     COACH_ANSWERS_TABLE as _TABLE,
     RegistryConfigError,
     RetestBlocked,
-    active_retest_for_anchor,
     arrange_retest,
     coach_answer_content_sha as _content_sha,
     coach_answer_row as _confirmed_row,
     coach_retest_list,
     load_registry,
+    objective_next_step,
     objective_retest_state,
     objective_task_evidence,
     project_hints,
     record_retest_outcome,
-    retest_anchor_blockers,
-    retest_anchor_view,
-    retest_candidates,
     retest_coach_view,
-    resolve_content_snapshot,
+    scan_retest_candidates,
     was_issued,
 )
 
@@ -315,14 +312,20 @@ def coach_review(
                 stem, answer, grading_note, _, created_at = _confirmed_row(db, student, evidence)
                 answers.append({**evidence, "stem": stem, "answer": answer, "grading_note": grading_note,
                                 "created_at": created_at, "assignment_ref": ref})
+            objective_ref = (task.get("definition") or {}).get("objective_ref")
+            retest_state = (
+                objective_retest_state(db, student, objective_ref)
+                if objective_ref is not None else None
+            )
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "回看暂不可用。") from None
-    # Z17：授权教练回看学生何时用了什么帮助（文本/层级/时间）；原答与提示同页共存。
+    # Z17/Z20：原答与提示同页共存；独立掌握待验与 /coach/evidence 共用 service 状态投影（不再硬编码 True）。
     return {
         "assignment_ref": ref, "answers": answers,
         "hints": project_hints(task),
-        # 受助答对不等于独立掌握；无提示记录也不是独立证据：待验恒真。
-        "independent_mastery_pending": True,
+        "independent_mastery_pending": (
+            retest_state["independent_mastery_pending"] if retest_state is not None else True
+        ),
         "engineering_simulation": True,
     }
 
@@ -362,13 +365,7 @@ def coach_evidence(
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "跨会话证据暂不可用。") from None
     pending = retest_state["independent_mastery_pending"]
-    if not pending:
-        next_step = "已按延迟独立复测达标结项；按下次检查时间跟踪保持。"
-    elif retest_state["active_retest"] is not None:
-        active = retest_state["active_retest"]
-        next_step = f"复测在途（{active['retest_id']}，到期 {active['due_at']}），到期后独立作答再判定。"
-    else:
-        next_step = "核对算理与自检，再安排独立复测。"
+    next_step = objective_next_step(retest_state)
     return {
         "learner_user_id": learner_user_id,
         "student_ref": {"id": student_id, "version": 0},
@@ -379,6 +376,7 @@ def coach_evidence(
         "retest_state": {
             "active_retest": retest_state["active_retest"],
             "closed_retest": retest_state["closed_retest"],
+            "latest_retest": retest_state["latest_retest"],
         },
         "engineering_simulation": True,
     }
@@ -390,68 +388,27 @@ def coach_retest_candidates(
     assignment_id: str = Query(pattern=_ID), assignment_version: int = Query(1, gt=0),
     payload=Depends(require_auth),
 ) -> dict:
-    """Z20 候选扫描（只读）：锚定独立条件 → 保留验收池中同目标、未曝光、已批准的题。
-
-    缺依据（待人工批准）以 pending_count 呈现，不替人工批准；在途复计入 blockers。
-    """
+    """Z20 候选扫描（只读）：锚定/快照/数值题候选筛选全部下沉 service，路由只鉴权与映射。"""
     coach_id = _coach(payload)
     student_id = _learner_student(coach_id, learner_user_id)
     ref = {"id": assignment_id, "version": assignment_version}
     try:
         with ledger_core.connection(_db_path()) as db:
             tasks, _ = ledger_core.replay(db)
-            anchor = tasks.get(ledger_core.task_key(student_id, ref))
-            if anchor is None:
-                raise _err(404, "anchor_not_found", "锚定任务不存在或不属于该学生。")
-            blockers = retest_anchor_blockers(anchor)
-            active = active_retest_for_anchor(db, student_id, ref)
-            if active is not None:
-                blockers.append({
-                    "code": "retest_in_progress",
-                    "message": f"该锚定已有在途复测（{active['retest_id']}，到期 {active['due_at']}），请先判定其结果。",
-                })
-            if blockers:
-                return {
-                    "state": "blocked",
-                    "learner_user_id": learner_user_id,
-                    "student_ref": {"id": student_id, "version": 0},
-                    "anchor": {
-                        "assignment_ref": dict(anchor["assignment_ref"]),
-                        "objective_ref": dict((anchor.get("definition") or {}).get("objective_ref") or {}),
-                        "status": anchor["status"],
-                        "school_answer_present": anchor.get("coach_answer") is not None,
-                        "hint_count": len(anchor.get("interventions") or {}),
-                    },
-                    "blockers": blockers,
-                    "candidates": [],
-                    "pending_count": 0,
-                    "engineering_simulation": True,
-                }
-            try:
-                registry = load_registry(os.environ.get("STUDENT_TODAY_REGISTRY") or None)
-            except RegistryConfigError:
-                raise _err(503, "registry_config_error", "内容注册异常。") from None
-            entry = registry.get((ref["id"], anchor["task_digest"]))
-            if entry is None or entry.get("engineering_fixture") is not True:
-                raise _err(409, "anchor_content_not_registered", "锚定内容未注册为工程模拟。")
-            state, code, snapshot = resolve_content_snapshot(
-                entry, anchor["definition"]["learning_content_refs"],
-                anchor["definition"]["objective_ref"], "learning",
+            scan = scan_retest_candidates(
+                db, tasks, student_id, ref,
+                lambda: load_registry(os.environ.get("STUDENT_TODAY_REGISTRY") or None),
             )
-            if state != "ready":
-                raise _err(409, "anchor_content_not_ready", f"锚定内容未就绪（{code}）。")
-            candidates, pending = retest_candidates(db, tasks, student_id, anchor, snapshot)
-            anchor_view = retest_anchor_view(anchor, snapshot)
+    except RegistryConfigError:
+        raise _err(503, "registry_config_error", "内容注册异常。") from None
+    except RetestBlocked as exc:
+        raise _err(exc.status, exc.code, exc.message) from None
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "候选扫描暂不可用。") from None
     return {
-        "state": "ready",
+        **scan,
         "learner_user_id": learner_user_id,
         "student_ref": {"id": student_id, "version": 0},
-        "anchor": anchor_view,
-        "blockers": [],
-        "candidates": candidates,
-        "pending_count": pending,
         "engineering_simulation": True,
     }
 

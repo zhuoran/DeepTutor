@@ -12,11 +12,13 @@
 from __future__ import annotations
 
 import csv
+from decimal import Decimal
 import hashlib
 import io
 import json
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+import re
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -477,6 +479,37 @@ RETESTS_TABLE = "retests"
 # diagnose=回流补诊断；absent=缺席（无 delayed 作答）。均须人工教练给出。
 RETEST_DECISIONS = ("close", "remediate", "diagnose", "absent")
 
+# 数值题准入规则单一事实源（学生作答入口 _open_numeric_item 与复测候选扫描共用）：
+# 当前仅支持无选项、无图示且教师答案为有限十进制数值的题目。
+MAX_NUMERIC_ANSWER_LENGTH = 32
+_NUMERIC_ANSWER_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+
+
+def parse_numeric_answer(text: str) -> Decimal:
+    """解析学生/教师数值答案；非有限十进制数或超长抛 ValueError。"""
+    if not isinstance(text, str):
+        raise ValueError("invalid numeric answer")
+    value = text.strip()
+    if len(value) > MAX_NUMERIC_ANSWER_LENGTH or not _NUMERIC_ANSWER_RE.fullmatch(value):
+        raise ValueError("invalid numeric answer")
+    return Decimal(value)
+
+
+def numeric_item_expected(row: dict, teacher_answers: dict) -> tuple[Decimal | None, str | None]:
+    """校验题目是否满足当前学生数值入口作答与判分条件；返回 (expected, reason)。"""
+    try:
+        expected = parse_numeric_answer(teacher_answers[row["answer_key"]]["answer"])
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return None, "此任务暂不具备数值判分条件。"
+    try:
+        has_options = bool(ledger_core.load_json(row["options"]))
+        has_figures = bool(ledger_core.load_json(row["figures"]))
+    except (KeyError, TypeError, ledger_core.LedgerError):
+        return None, "此任务暂不具备数值作答条件。"
+    if has_options or has_figures:
+        return None, "此任务暂不具备数值作答条件。"
+    return expected, None
+
 
 class RetestBlocked(Exception):
     """复测业务拒绝（路由层映射 _err）；status/code/message 一次给出。"""
@@ -539,10 +572,11 @@ def _retest_rows(db, student_id: str) -> list[dict]:
 
 
 def _retest_view(row: dict) -> dict:
-    """复测行对外投影：JSON 引用列还原为对象，布尔列还原为布尔。"""
+    """复测行对外投影：JSON 引用列与 scoring 还原为对象，布尔列还原为布尔。"""
     view = dict(row)
     for key in ("anchor_ref", "objective_ref", "assignment_ref", "item_ref"):
         view[key] = ledger_core.load_json(row[key])
+    view["scoring"] = ledger_core.load_json(row["scoring"]) if row.get("scoring") else None
     view["engineering_fixture"] = bool(row["engineering_fixture"])
     for key in ("assisted", "reasoning_confirmed"):
         view[key] = None if row[key] is None else bool(row[key])
@@ -650,14 +684,15 @@ def retest_anchor_blockers(anchor_task: dict) -> list[dict]:
 
 
 def retest_candidates(db, tasks: dict, student_id: str, anchor_task: dict, snapshot) -> tuple[list[dict], int]:
-    """候选扫描：保留验收池中同目标、已批准、对该学生未曝光的题。
+    """候选扫描：保留验收池中同目标、已批准、对该学生未曝光且满足数值入口条件的题。
 
-    曝光以“已下发”计（无法证明学生没看过已下发任务的题面）；题族排除锚定包内
-    一切已曝光题的族（复测不得复用学生做过的模板）。pending=符合同目标与曝光
-    规则但 reserved_check 批准缺失的题数——保留待核，不替人工批准。
+    曝光以“已下发”与历史复测行计（无法证明学生没看过已下发任务的题面），同题号跨版本
+    一律排除；题族排除同时合并当前包内已曝光题与历史 retests 行保存的 family_id
+    （跨包更新后不复发已曝光题族）。非数值题（含选项/图示或非十进制答案）直接过滤。
     """
     items, buffers = snapshot
     status_events = ledger_core.load_json(buffers["status_events.json"].decode("utf-8"))
+    teacher = ledger_core.load_json(buffers["teacher_answers.json"].decode("utf-8"))
     objective_ref = anchor_task["definition"]["objective_ref"]
     exposed = set()
     for key, task in tasks.items():
@@ -665,10 +700,13 @@ def retest_candidates(db, tasks: dict, student_id: str, anchor_task: dict, snaps
             continue
         for ref in (task.get("definition") or {}).get("learning_content_refs", []):
             exposed.add((ref["id"], ref["version"]))
-    for row in _retest_rows(db, student_id):
+    retest_rows = _retest_rows(db, student_id)
+    for row in retest_rows:
         ref = ledger_core.load_json(row["item_ref"])
         exposed.add((ref["id"], ref["version"]))
-    exposed_families = {items[ref]["family_id"] for ref in exposed if ref in items}
+    exposed_item_ids = {ref[0] for ref in exposed}
+    exposed_families = {items[ref]["family_id"] for ref in exposed if ref in items and items[ref].get("family_id")}
+    exposed_families.update(row["family_id"] for row in retest_rows if row.get("family_id"))
     candidates = []
     pending = 0
     for (item_id, version), row in sorted(items.items()):
@@ -680,14 +718,18 @@ def retest_candidates(db, tasks: dict, student_id: str, anchor_task: dict, snaps
                 continue
         except (ValueError, ledger_core.LedgerError):
             continue
-        if (item_id, version) in exposed or row.get("family_id") in exposed_families:
+        family_id = row.get("family_id") or ""
+        if (item_id, version) in exposed or item_id in exposed_item_ids or (family_id and family_id in exposed_families):
             continue
         if not _use_approved(row, status_events, "reserved_check"):
             pending += 1
             continue
+        expected, _ = numeric_item_expected(row, teacher)
+        if expected is None:
+            continue
         candidates.append({
             "item_ref": {"id": item_id, "version": version},
-            "family_id": row.get("family_id") or "",
+            "family_id": family_id,
             "stem": row["stem"],
         })
     return candidates, pending
@@ -713,6 +755,68 @@ def retest_anchor_view(anchor_task: dict, snapshot) -> dict:
     }
 
 
+def _anchor_blockers_with_active(db, student_id: str, anchor_ref: dict, anchor: dict) -> list[dict]:
+    blockers = retest_anchor_blockers(anchor)
+    active = active_retest_for_anchor(db, student_id, anchor_ref)
+    if active is not None:
+        blockers.append({
+            "code": "retest_in_progress",
+            "message": f"该锚定已有在途复测（{active['retest_id']}，到期 {active['due_at']}），请先判定其结果。",
+        })
+    return blockers
+
+
+def _resolve_anchor_snapshot(anchor: dict, anchor_ref: dict, registry: dict) -> tuple[dict, tuple[dict, dict]]:
+    """校验锚定内容注册为工程夹具且整包通过 check_package（不放宽整包人审门）。"""
+    entry = registry.get((anchor_ref["id"], anchor["task_digest"]))
+    if entry is None or entry.get("engineering_fixture") is not True:
+        raise RetestBlocked(409, "anchor_content_not_registered", "锚定内容未注册为工程模拟，不能安排复测。")
+    state, code, snapshot = resolve_content_snapshot(
+        entry, anchor["definition"]["learning_content_refs"],
+        anchor["definition"]["objective_ref"], "learning",
+    )
+    if state != "ready" or snapshot is None:
+        raise RetestBlocked(
+            409, "anchor_content_not_ready",
+            f"锚定内容包未就绪（{code}）：内容包须整包通过审核批准后方可安排复测。",
+        )
+    return entry, snapshot
+
+
+def scan_retest_candidates(
+    db, tasks: dict, student_id: str, anchor_ref: dict, load_registry_fn,
+) -> dict:
+    """复测候选扫描（只读业务编排下沉 service，与 arrange_retest 共用锚定与快照校验）。"""
+    anchor = tasks.get(ledger_core.task_key(student_id, anchor_ref))
+    if anchor is None:
+        raise RetestBlocked(404, "anchor_not_found", "锚定任务不存在或不属于该学生。")
+    blockers = _anchor_blockers_with_active(db, student_id, anchor_ref, anchor)
+    if blockers:
+        return {
+            "state": "blocked",
+            "anchor": {
+                "assignment_ref": dict(anchor["assignment_ref"]),
+                "objective_ref": dict((anchor.get("definition") or {}).get("objective_ref") or {}),
+                "status": anchor["status"],
+                "school_answer_present": anchor.get("coach_answer") is not None,
+                "hint_count": len(anchor.get("interventions") or {}),
+            },
+            "blockers": blockers,
+            "candidates": [],
+            "pending_count": 0,
+        }
+    registry = load_registry_fn()
+    _, snapshot = _resolve_anchor_snapshot(anchor, anchor_ref, registry)
+    candidates, pending = retest_candidates(db, tasks, student_id, anchor, snapshot)
+    return {
+        "state": "ready",
+        "anchor": retest_anchor_view(anchor, snapshot),
+        "blockers": [],
+        "candidates": candidates,
+        "pending_count": pending,
+    }
+
+
 def arrange_retest(
     db, tasks: dict, student_id: str, coach_id: str, anchor_ref: dict, item_ref: dict,
     due_at: str, note: str, registry: dict,
@@ -724,30 +828,16 @@ def arrange_retest(
     anchor = tasks.get(ledger_core.task_key(student_id, anchor_ref))
     if anchor is None:
         raise RetestBlocked(404, "anchor_not_found", "锚定任务不存在或不属于该学生。")
-    blockers = retest_anchor_blockers(anchor)
-    active = active_retest_for_anchor(db, student_id, anchor_ref)
-    if active is not None:
-        blockers.append({
-            "code": "retest_in_progress",
-            "message": f"该锚定已有在途复测（{active['retest_id']}，到期 {active['due_at']}），请先判定其结果。",
-        })
+    blockers = _anchor_blockers_with_active(db, student_id, anchor_ref, anchor)
     if blockers:
         raise RetestBlocked(409, blockers[0]["code"], "；".join(entry["message"] for entry in blockers))
-    entry = registry.get((anchor_ref["id"], anchor["task_digest"]))
-    if entry is None or entry.get("engineering_fixture") is not True:
-        raise RetestBlocked(409, "anchor_content_not_registered", "锚定内容未注册为工程模拟，不能安排复测。")
-    state, code, snapshot = resolve_content_snapshot(
-        entry, anchor["definition"]["learning_content_refs"],
-        anchor["definition"]["objective_ref"], "learning",
-    )
-    if state != "ready":
-        raise RetestBlocked(409, "anchor_content_not_ready", f"锚定内容未就绪（{code}），不能安排复测。")
+    entry, snapshot = _resolve_anchor_snapshot(anchor, anchor_ref, registry)
     candidates, pending = retest_candidates(db, tasks, student_id, anchor, snapshot)
     if not any(row["item_ref"] == item_ref for row in candidates):
-        detail = f"另有 {pending} 题待人工批准。" if pending else "请等待内容批准后再安排。"
+        detail = f"另有 {pending} 题待人工批准。" if pending else "请核对内容批准与数值题入口条件。"
         raise RetestBlocked(
             409, "retest_candidate_not_available",
-            "候选题不可用：须为已批准、同目标、该学生未曝光的保留验收题。" + detail,
+            "候选题不可用：须为已批准、同目标、未曝光、不同题族且符合数值入口的保留验收题。" + detail,
         )
     try:
         due_moment = ledger_core.timestamp(due_at)
@@ -878,12 +968,12 @@ def record_retest_outcome(
     delayed = sorted(
         (attempt for attempt in task.get("attempts", {}).values()
          if attempt["original"]["phase"] == "delayed"),
-        key=lambda attempt: attempt["original"]["ended_at"],
+        key=lambda attempt: (ledger_core.timestamp(attempt["original"]["ended_at"]), attempt["original"]["attempt_id"]),
     )
     if assisted and not assistance_note:
         raise RetestBlocked(422, "assistance_note_required", "受助判定须记录可辨认的实际帮助。")
     if decision == "close":
-        if assisted:
+        if assisted or task.get("interventions"):
             raise RetestBlocked(409, "assisted_not_independent", "受助作答不能作为独立达标。")
         if not delayed:
             raise RetestBlocked(409, "retest_attempt_missing", "无复测作答（缺席），不能结项。")
@@ -922,26 +1012,86 @@ def record_retest_outcome(
 
 
 def objective_retest_state(db, student_id: str, objective_ref: dict) -> dict:
-    """目标的独立掌握状态：教练 close 判定 = 结项（台账无终态，判定存复测行）。"""
-    if not _retest_present(db):
-        return {"independent_mastery_pending": True, "active_retest": None, "closed_retest": None}
-    closed = db.execute(
-        "SELECT retest_id, decided_at, next_check_at FROM retests "
-        "WHERE student_id=? AND objective_ref=? AND decision='close' "
-        "ORDER BY decided_at DESC, retest_id LIMIT 1",
-        (student_id, ledger_core.canonical(objective_ref)),
-    ).fetchone()
-    active = db.execute(
-        "SELECT retest_id, due_at FROM retests "
-        "WHERE student_id=? AND objective_ref=? AND decision IS NULL "
-        "ORDER BY due_at DESC, retest_id LIMIT 1",
-        (student_id, ledger_core.canonical(objective_ref)),
-    ).fetchone()
-    return {
-        "independent_mastery_pending": closed is None,
-        "active_retest": {"retest_id": active[0], "due_at": active[1]} if active else None,
-        "closed_retest": {"retest_id": closed[0], "decided_at": closed[1], "next_check_at": closed[2]} if closed else None,
+    """目标的独立掌握状态（按真实时间序反映最近一轮，保留历史；旧 close 不掩盖新一轮）。"""
+    empty = {
+        "independent_mastery_pending": True,
+        "active_retest": None,
+        "closed_retest": None,
+        "latest_retest": None,
     }
+    if not _retest_present(db):
+        return empty
+    rows = db.execute(
+        f"SELECT retest_id, due_at, created_at, decision, decided_at, next_check_at FROM {RETESTS_TABLE} "
+        "WHERE student_id=? AND objective_ref=?",
+        (student_id, ledger_core.canonical(objective_ref)),
+    ).fetchall()
+    if not rows:
+        return empty
+    records = [
+        {
+            "retest_id": row[0],
+            "due_at": row[1],
+            "created_at": row[2],
+            "decision": row[3],
+            "decided": row[3] is not None,
+            "decided_at": row[4],
+            "next_check_at": row[5],
+        }
+        for row in rows
+    ]
+    active_rows = [item for item in records if not item["decided"]]
+    active = (
+        max(active_rows, key=lambda item: (ledger_core.timestamp(item["created_at"]), item["retest_id"]))
+        if active_rows else None
+    )
+    ordered = sorted(
+        records,
+        key=lambda item: (
+            ledger_core.timestamp(item["decided_at"] or item["created_at"]),
+            ledger_core.timestamp(item["created_at"]),
+            item["retest_id"],
+        ),
+    )
+    latest = ordered[-1]
+    is_closed = active is None and latest["decision"] == "close"
+    return {
+        "independent_mastery_pending": not is_closed,
+        "active_retest": {"retest_id": active["retest_id"], "due_at": active["due_at"]} if active else None,
+        "closed_retest": (
+            {
+                "retest_id": latest["retest_id"],
+                "decided_at": latest["decided_at"],
+                "next_check_at": latest["next_check_at"],
+            }
+            if is_closed else None
+        ),
+        "latest_retest": {
+            "retest_id": latest["retest_id"],
+            "decision": latest["decision"],
+            "decided": latest["decided"],
+            "due_at": latest["due_at"],
+            "decided_at": latest["decided_at"],
+            "next_check_at": latest["next_check_at"],
+        },
+    }
+
+
+def objective_next_step(retest_state: dict) -> str:
+    """基于目标复测状态的下一步说明（/coach/evidence 与学生回看共享语义）。"""
+    if not retest_state["independent_mastery_pending"]:
+        return "已按延迟独立复测达标结项；按下次检查时间跟踪保持。"
+    active = retest_state.get("active_retest")
+    if active is not None:
+        return f"复测在途（{active['retest_id']}，到期 {active['due_at']}），到期后独立作答再判定。"
+    latest = retest_state.get("latest_retest")
+    if latest is not None and latest.get("decided"):
+        labels = {"remediate": "需补练", "diagnose": "需补诊断", "absent": "缺席"}
+        label = labels.get(latest.get("decision") or "", latest.get("decision") or "已判定")
+        next_at = latest.get("next_check_at")
+        suffix = f"，下次检查 {next_at}" if next_at else ""
+        return f"最近一次复测判定为{label}（{latest['retest_id']}{suffix}），请按回流安排跟进。"
+    return "核对算理与自检，再安排独立复测。"
 
 
 def retest_evidence(db, tasks: dict, view: dict) -> dict:
@@ -951,7 +1101,6 @@ def retest_evidence(db, tasks: dict, view: dict) -> dict:
     hints = project_hints(task) if task else []
     return {
         **view,
-        "scoring": ledger_core.load_json(view["scoring"]) if view["scoring"] else None,
         "status": task["status"] if task else None,
         "attempts": attempts,
         "hints": hints,
@@ -965,8 +1114,15 @@ def retest_coach_view(view: dict) -> dict:
 
 
 def coach_retest_list(db, tasks: dict, student_id: str) -> list[dict]:
-    """教练复测列表（只读）：旧库无表 → 空列表；每行附作答史/评分要点/判定。"""
+    """教练复测列表（只读）：旧库无表 → 空列表；每行附作答史/评分要点/判定。
+
+    排序用 ledger 时间戳：created_at 历史上可能带/不带时区混写，字符串序不可靠；
+    平手按 retest_id 保持稳定。
+    """
     if not _retest_present(db):
         return []
-    return [retest_coach_view(retest_evidence(db, tasks, _retest_view(row)))
-            for row in _retest_rows(db, student_id)]
+    rows = sorted(
+        _retest_rows(db, student_id),
+        key=lambda row: (ledger_core.timestamp(row["created_at"]), row["retest_id"]),
+    )
+    return [retest_coach_view(retest_evidence(db, tasks, _retest_view(row))) for row in rows]

@@ -9,10 +9,12 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import GuardianSettingsPage from "@/features/settings/sections/GuardianSettingsSection";
 import {
+  arrangeRetest,
   getCoachAnswers,
   getCoachEvidence,
   getCoachTasks,
   getGuardianMaterials,
+  getRetestCandidates,
   listGuardianRelationships,
   listRetests,
   recordCoachAnswer,
@@ -531,4 +533,283 @@ it("renders cross-session evidence across tasks with per-task attribution and ne
   ).toBeTruthy();
   // 界面不再出现原始 ISO 时间串（全部经本地化渲染）
   expect(view.container.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+});
+
+it("handles close->rearrange with evidence 503 fallback, object criteria, delayed labels, and assisted uncheck", async () => {
+  vi.mocked(listGuardianRelationships).mockResolvedValue([
+    {
+      id: "rel-a",
+      guardian_user_id: "g1",
+      guardian_username: "Coach",
+      learner_user_id: "A",
+      learner_username: "Learner A",
+      permissions: ["assign_materials"],
+    },
+  ]);
+  vi.mocked(getCoachTasks).mockResolvedValue({
+    state: "ready",
+    learner_user_id: "A",
+    student_ref: { id: "stu_A", version: 0 },
+    tasks: [
+      {
+        display_index: 1,
+        student_ref: { id: "stu_A", version: 0 },
+        assignment_ref: { id: "asg_1", version: 1 },
+        objective_ref: { id: "obj_1", version: 1 },
+        status: "in_progress",
+        has_coach_answer: true,
+      },
+    ],
+    engineering_simulation: true,
+  });
+
+  // 初始态：旧 close（两个接口均 pending=false，待验横幅应消失），且含对象元素的 criteria 不崩
+  vi.mocked(getCoachAnswers)
+    .mockResolvedValueOnce({
+      assignment_ref: { id: "asg_1", version: 1 },
+      answers: [],
+      hints: [],
+      independent_mastery_pending: false,
+      engineering_simulation: true,
+    })
+    .mockResolvedValueOnce({
+      assignment_ref: { id: "asg_1", version: 1 },
+      answers: [],
+      hints: [],
+      independent_mastery_pending: true,
+      engineering_simulation: true,
+    });
+
+  vi.mocked(getCoachEvidence)
+    .mockResolvedValueOnce({
+      learner_user_id: "A",
+      student_ref: { id: "stu_A", version: 0 },
+      objective_ref: { id: "obj_1", version: 1 },
+      tasks: [
+        {
+          assignment_ref: { id: "asg_retest_1", version: 1 },
+          status: "in_progress",
+          created_at: "2026-11-26T10:00:00Z",
+          school_answers: [],
+          attempts: [
+            {
+              attempt_id: "att_delayed_1",
+              answer: "60",
+              result: "correct",
+              item_ref: { id: "rc_1", version: 1 },
+              at: "2026-11-27T10:00:00Z",
+              phase: "delayed",
+              correction_reason: null,
+              self_check: "估算1.5x40=60",
+              reasoning: "15x40=600再除以10",
+            },
+          ],
+          hints: [],
+        },
+      ],
+      independent_mastery_pending: false,
+      next_step: "closed",
+      retest_state: {
+        independent_mastery_pending: false,
+        active_retest: null,
+        closed_retest: { retest_id: "rt_1", decided_at: "2026-11-27T11:00:00Z", next_check_at: null },
+        latest_retest: {
+          retest_id: "rt_1",
+          decision: "close",
+          decided: true,
+          due_at: "2026-11-27T09:00:00Z",
+          decided_at: "2026-11-27T11:00:00Z",
+          next_check_at: null,
+        },
+      },
+      engineering_simulation: true,
+    })
+    .mockRejectedValueOnce(new Error("evidence 503"));
+
+  vi.mocked(listRetests)
+    .mockResolvedValueOnce({
+      state: "ready",
+      learner_user_id: "A",
+      student_ref: { id: "stu_A", version: 0 },
+      retests: [
+        {
+          retest_id: "rt_1",
+          student_id: "stu_A",
+          anchor_ref: { id: "asg_1", version: 1 },
+          objective_ref: { id: "obj_1", version: 1 },
+          assignment_ref: { id: "asg_retest_1", version: 1 },
+          item_ref: { id: "rc_1", version: 1 },
+          family_id: "fam_1",
+          stem: "1.5×40=____",
+          scoring: {
+            status: "ai_draft_pending_human",
+            basis: "Draft basis",
+            criteria: ["Plain text criterion", { rule: "decimal_shift", points: 2 }],
+          },
+          package_manifest_sha256: "a".repeat(64),
+          engineering_fixture: true,
+          due_at: "2026-11-27T09:00:00Z",
+          note: "",
+          created_by: "g1",
+          created_at: "2026-11-26T10:00:00Z",
+          decision: "close",
+          assisted: false,
+          assistance_note: null,
+          reasoning_confirmed: true,
+          reasoning_note: "ok",
+          next_check_at: null,
+          decided_by: "g1",
+          decided_at: "2026-11-27T11:00:00Z",
+          decided: true,
+          status: "in_progress",
+          attempts: [],
+          hints: [],
+          delayed_attempt_count: 1,
+        },
+      ],
+      engineering_simulation: true,
+    })
+    .mockResolvedValueOnce({
+      state: "ready",
+      learner_user_id: "A",
+      student_ref: { id: "stu_A", version: 0 },
+      retests: [
+        {
+          retest_id: "rt_2",
+          student_id: "stu_A",
+          anchor_ref: { id: "asg_1", version: 1 },
+          objective_ref: { id: "obj_1", version: 1 },
+          assignment_ref: { id: "asg_retest_2", version: 1 },
+          item_ref: { id: "rc_2", version: 1 },
+          family_id: "fam_2",
+          stem: "2.5×40=____",
+          scoring: null,
+          package_manifest_sha256: "a".repeat(64),
+          engineering_fixture: true,
+          due_at: "2026-11-28T09:00:00Z",
+          note: "",
+          created_by: "g1",
+          created_at: "2026-11-27T12:00:00Z",
+          decision: null,
+          assisted: null,
+          assistance_note: null,
+          reasoning_confirmed: null,
+          reasoning_note: null,
+          next_check_at: null,
+          decided_by: null,
+          decided_at: null,
+          decided: false,
+          status: "issued",
+          attempts: [],
+          hints: [],
+          delayed_attempt_count: 0,
+        },
+      ],
+      engineering_simulation: true,
+    });
+
+  vi.mocked(getRetestCandidates).mockResolvedValue({
+    state: "ready",
+    learner_user_id: "A",
+    student_ref: { id: "stu_A", version: 0 },
+    anchor: {
+      assignment_ref: { id: "asg_1", version: 1 },
+      objective_ref: { id: "obj_1", version: 1 },
+      status: "in_progress",
+      stem: "0.72×60=____",
+      school_answer_present: true,
+      hint_count: 1,
+      corrected_after_help: true,
+    },
+    blockers: [],
+    candidates: [{ item_ref: { id: "rc_2", version: 1 }, family_id: "fam_2", stem: "2.5×40=____" }],
+    pending_count: 0,
+    engineering_simulation: true,
+  });
+  vi.mocked(arrangeRetest).mockResolvedValue({
+    retest: {
+      retest_id: "rt_2",
+      student_id: "stu_A",
+      anchor_ref: { id: "asg_1", version: 1 },
+      objective_ref: { id: "obj_1", version: 1 },
+      assignment_ref: { id: "asg_retest_2", version: 1 },
+      item_ref: { id: "rc_2", version: 1 },
+      family_id: "fam_2",
+      stem: "2.5×40=____",
+      scoring: null,
+      package_manifest_sha256: "a".repeat(64),
+      engineering_fixture: true,
+      due_at: "2026-11-28T09:00:00Z",
+      note: "",
+      created_by: "g1",
+      created_at: "2026-11-27T12:00:00Z",
+      decision: null,
+      assisted: null,
+      assistance_note: null,
+      reasoning_confirmed: null,
+      reasoning_note: null,
+      next_check_at: null,
+      decided_by: null,
+      decided_at: null,
+      decided: false,
+      status: "issued",
+      attempts: [],
+      hints: [],
+      delayed_attempt_count: 0,
+    },
+    assignment_ref: { id: "asg_retest_2", version: 1 },
+    engineering_simulation: true,
+  });
+
+  render(<GuardianSettingsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: /Learner A/ }));
+
+  // 1. 正常 close：横幅消失，评分要点（含对象元素）安全渲染，delayed 作答标为 Independent retest answer 且显示算理/自检
+  await screen.findByText("Plain text criterion");
+  expect(screen.getByText('{"rule":"decimal_shift","points":2}')).toBeTruthy();
+  expect(screen.getByText("AI draft pending human verification")).toBeTruthy();
+  expect(screen.getByText(/Independent retest answer/)).toBeTruthy();
+  expect(screen.getByText("15x40=600再除以10")).toBeTruthy();
+  expect(screen.getByText(/估算1\.5x40=60/)).toBeTruthy();
+  expect(
+    screen.queryByText(
+      "Independent mastery pending: this task is not yet verified as mastered independently.",
+    ),
+  ).toBeNull();
+
+  // 2. 扫描后显示锚定题面并安排新复测；安排后 answers 返回 pending=true、evidence 503：
+  //    旧 close 不得压掉待验横幅，且旧结项下一步不得残留
+  fireEvent.click(screen.getByRole("button", { name: "Scan retest candidates" }));
+  await screen.findByText("0.72×60=____");
+  fireEvent.change(screen.getByLabelText("Due at (required, later than now)"), {
+    target: { value: "2026-11-28T17:00" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Arrange retest" }));
+
+  await screen.findByText(
+    "Independent mastery pending: this task is not yet verified as mastered independently.",
+  );
+  await screen.findByText("Cross-session evidence is unavailable right now.");
+  expect(
+    screen.queryByText(
+      "Next step: objective closed via delayed independent retest; follow up at the next check if scheduled.",
+    ),
+  ).toBeNull();
+
+  // 3. 新在途复测的判定表单：选 remediate 勾选受助再切回 close，受助不自动清空、复选框未锁死且可手动取消，受助态阻 close
+  const select = await screen.findByLabelText("Decision");
+  const assistedBox = screen.getByLabelText(
+    "Learner received assistance during the retest",
+  ) as HTMLInputElement;
+  fireEvent.change(select, { target: { value: "remediate" } });
+  fireEvent.click(assistedBox);
+  expect(assistedBox.checked).toBe(true);
+  fireEvent.change(select, { target: { value: "close" } });
+  expect(assistedBox.checked).toBe(true);
+  expect(assistedBox.disabled).toBe(false);
+  expect(
+    (screen.getByRole("button", { name: "Record decision" }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  fireEvent.click(assistedBox);
+  expect(assistedBox.checked).toBe(false);
 });

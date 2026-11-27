@@ -14,7 +14,6 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import os
 from pathlib import Path
-import re
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query
@@ -27,11 +26,15 @@ from deeptutor.student_today import ledger_core
 from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
 from deeptutor.student_today.service import (
     HINT_ID_PREFIX,
+    MAX_NUMERIC_ANSWER_LENGTH,
     NOTE_FIELDS,
     RegistryConfigError,
     RESPONSE_PREFIX,
-    objective_retest_state,
     load_registry,
+    numeric_item_expected,
+    objective_next_step,
+    objective_retest_state,
+    parse_numeric_answer,
     project_attempts,
     project_hints,
     retest_entry,
@@ -44,10 +47,9 @@ from deeptutor.student_today.service import (
 router = APIRouter(route_class=PrivateTaskRoute)
 _ACTIVE = {"issued", "in_progress", "awaiting_check", "needs_support"}
 _ID = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
-_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 # Z19：responses 表契约单一事实源在 service；本文件保留私有别名供既有用点（提交/幂等比对）。
 _RESPONSE_PREFIX = RESPONSE_PREFIX
-_MAX_ANSWER_LENGTH = 32
+_MAX_ANSWER_LENGTH = MAX_NUMERIC_ANSWER_LENGTH
 _MAX_NOTE_LENGTH = 500
 _NOTE_FIELDS = NOTE_FIELDS
 
@@ -121,10 +123,7 @@ def _task(tasks: dict, student: str, ref: dict) -> dict:
 
 
 def _numeric(text: str) -> Decimal:
-    value = text.strip()
-    if len(value) > _MAX_ANSWER_LENGTH or not _NUMBER.fullmatch(value):
-        raise ValueError("invalid numeric answer")
-    return Decimal(value)
+    return parse_numeric_answer(text)
 
 
 def _open_numeric_item(db, student: str, task: dict) -> tuple[dict, str, Decimal, dict | None]:
@@ -162,11 +161,11 @@ def _open_numeric_item(db, student: str, task: dict) -> tuple[dict, str, Decimal
     row = items[(ref["id"], ref["version"])]
     try:
         teacher = ledger_core.load_json(files["teacher_answers.json"].decode("utf-8"))
-        expected = _numeric(teacher[row["answer_key"]]["answer"])
-    except (KeyError, ValueError, AttributeError, TypeError):
+    except (KeyError, ValueError, UnicodeError, ledger_core.LedgerError):
         raise _err(409, "pending_content", "此任务暂不具备数值判分条件。") from None
-    if ledger_core.load_json(row["options"]) or ledger_core.load_json(row["figures"]):
-        raise _err(409, "pending_content", "此任务暂不具备数值作答条件。")
+    expected, reason = numeric_item_expected(row, teacher)
+    if expected is None:
+        raise _err(409, "pending_content", reason or "此任务暂不具备数值作答条件。")
     return {**ref, "stem": row["stem"]}, entry["package_manifest_sha256"], expected, retest
 
 
@@ -190,12 +189,10 @@ def _submission_result(attempt_id: str, original: dict, duplicate: bool, count: 
 
 
 def _mastery_fields(db, student: str, task: dict) -> dict:
-    """目标级独立掌握状态（Z20：教练复测 close 判定 = 结项；受助答对≠独立掌握）。"""
+    """目标级独立掌握状态（Z20：按最新一轮复测投影给出，受助答对≠独立掌握）。"""
     state = objective_retest_state(db, student, task["definition"]["objective_ref"])
-    if state["closed_retest"] is not None:
-        note = "该目标已按延迟独立复测达标结项。"
-    elif state["active_retest"] is not None:
-        note = f"复测已安排：到期时间 {state['active_retest']['due_at']}，到期后独立作答。"
+    if state["latest_retest"] is not None:
+        note = objective_next_step(state)
     else:
         note = None
     return {
@@ -345,10 +342,10 @@ def submit_answer(body: SubmitRequest, payload=Depends(require_auth)) -> dict:
                     db.execute(f"ALTER TABLE responses ADD COLUMN {column} TEXT")
             notes = {name: _note(getattr(body, name)) for name in _NOTE_FIELDS}
             if retest is not None:
-                # Z20 复测：独立作答，算理必填；订正原因/自检是受助订正流程的字段，复测不适用。
+                # Z20 复测：独立作答，算理必填、自检选填保留；订正原因仅属受助订正流程，复测置空。
                 if notes["reasoning"] is None:
                     raise _err(422, "reasoning_required", "复测作答请写出算理：你是怎样确定结果的？")
-                notes["correction_reason"] = notes["self_check"] = None
+                notes["correction_reason"] = None
             prior = task["attempts"].get(body.attempt_id)
             if prior is not None:
                 original = prior["original"]

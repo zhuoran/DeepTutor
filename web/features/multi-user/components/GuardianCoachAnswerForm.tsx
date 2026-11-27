@@ -53,15 +53,28 @@ const RETEST_DECISION_LABEL: Record<string, string> = {
   absent: "Absent (no independent answer)",
 };
 
+function formatCriterion(item: unknown): string {
+  if (typeof item === "string") return item;
+  if (typeof item === "number" || typeof item === "boolean") return String(item);
+  if (item == null) return "";
+  try {
+    return JSON.stringify(item);
+  } catch {
+    return String(item);
+  }
+}
+
 // Z20 延迟独立复测：候选扫描 → 安排（明确到期时间）→ 判定（结项/补练/补诊断/缺席）。
 // 列表行来自真实后端（含 delayed 作答史与评分要点）；界面只呈现与提交，
 // 规则（到期校验/独立门槛/下次检查时间）全部以服务端校验为准，提交按钮做同门槛前置。
 function RetestPanel({
   learnerUserId,
   anchorRef,
+  onChanged,
 }: {
   learnerUserId: string;
   anchorRef: CoachRef;
+  onChanged: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const gen = useRef(0);
@@ -209,6 +222,7 @@ function RetestPanel({
         setDueAt("");
         setNote("");
         refreshList();
+        onChanged();
       })
       .catch((reason: unknown) => {
         if (current !== gen.current || controller.signal.aborted) return;
@@ -219,14 +233,12 @@ function RetestPanel({
       });
   };
 
-  // 每锚定至多一个在途复测（部分唯一索引 retests_one_active）：判定表单只针对该行。
-  const anchorRetests = (retests ?? [])
-    .filter(
-      (row) =>
-        row.anchor_ref.id === anchorRef.id &&
-        row.anchor_ref.version === anchorRef.version,
-    )
-    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  // 每锚定至多一个在途复测（部分唯一索引 retests_one_active）：后端已按真实时间戳排序，保留原序。
+  const anchorRetests = (retests ?? []).filter(
+    (row) =>
+      row.anchor_ref.id === anchorRef.id &&
+      row.anchor_ref.version === anchorRef.version,
+  );
   const pendingRow = anchorRetests.find((row) => !row.decided);
 
   const decide = () => {
@@ -266,6 +278,7 @@ function RetestPanel({
         setReasoningNote("");
         setNextCheckAt("");
         refreshList();
+        onChanged();
       })
       .catch((reason: unknown) => {
         if (current !== gen.current || controller.signal.aborted) return;
@@ -313,10 +326,18 @@ function RetestPanel({
         )}
         {scan && scan.state === "ready" && (
           <div className="space-y-2">
+            {scan.anchor.stem && (
+              <div className="rounded-md bg-[var(--muted)]/40 px-2 py-1 text-[var(--muted-foreground)]">
+                <span>{t("Anchor question stem")}: </span>
+                <span className="whitespace-pre-wrap break-words text-[var(--foreground)]">
+                  {scan.anchor.stem}
+                </span>
+              </div>
+            )}
             {scan.candidates.length === 0 ? (
               <p className="text-[var(--muted-foreground)]">
                 {t(
-                  "No eligible retest candidates right now: approved reserved-check items for this objective are exhausted.",
+                  "No eligible retest candidates right now: approved numeric reserved-check items for this objective are exhausted.",
                 )}
               </p>
             ) : (
@@ -351,14 +372,6 @@ function RetestPanel({
                   </label>
                 ))}
               </div>
-            )}
-            {scan.pending_count > 0 && (
-              <p className="text-[var(--muted-foreground)]">
-                {t(
-                  "{{count}} candidate(s) match but await human approval; they are not offered for arrangement.",
-                  { count: scan.pending_count },
-                )}
-              </p>
             )}
             {scan.candidates.length > 0 && (
               <div className="space-y-2 rounded-md border border-[var(--border)] p-2">
@@ -413,6 +426,11 @@ function RetestPanel({
           )}
         </p>
       )}
+      {decisionOk && (
+        <p className="rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-700 dark:text-emerald-400">
+          {decisionOk}
+        </p>
+      )}
 
       {listError ? (
         <p className="text-[var(--muted-foreground)]">
@@ -441,11 +459,40 @@ function RetestPanel({
                 {t(RETEST_DECISION_LABEL[row.decision ?? ""] ?? "Decision pending")}
               </div>
               <div className="whitespace-pre-wrap break-words">{row.stem}</div>
-              {row.scoring?.basis && (
-                <div className="text-[var(--muted-foreground)]">
-                  {t("Scoring basis: {{text}}", { text: row.scoring.basis })}
-                </div>
-              )}
+              {row.scoring && (() => {
+                const criteriaItems = Array.isArray(row.scoring.criteria)
+                  ? row.scoring.criteria.map(formatCriterion).filter(Boolean)
+                  : [];
+                const basis = typeof row.scoring.basis === "string" ? row.scoring.basis : "";
+                const pendingHuman = row.scoring.status === "ai_draft_pending_human";
+                if (criteriaItems.length === 0 && !basis && !pendingHuman) return null;
+                return (
+                  <div className="space-y-0.5 rounded-md bg-[var(--muted)]/30 p-2 text-[var(--muted-foreground)]">
+                    {criteriaItems.length > 0 && (
+                      <div>
+                        <div className="font-medium text-[var(--foreground)]">
+                          {t("Scoring criteria")}
+                        </div>
+                        <ul className="list-disc pl-4">
+                          {criteriaItems.map((criterion, idx) => (
+                            <li key={idx} className="whitespace-pre-wrap break-words">
+                              {criterion}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {basis && (
+                      <div>
+                        {t("Scoring basis: {{text}}", { text: basis })}
+                      </div>
+                    )}
+                    {pendingHuman && (
+                      <div>{t("AI draft pending human verification")}</div>
+                    )}
+                  </div>
+                );
+              })()}
               <div className="text-[var(--muted-foreground)]">
                 {t("Attempts: {{count}}", { count: row.delayed_attempt_count })}
                 {" · "}
@@ -473,6 +520,16 @@ function RetestPanel({
                       </span>
                       <span className="whitespace-pre-wrap break-words">
                         {attempt.reasoning}
+                      </span>
+                    </div>
+                  )}
+                  {attempt.self_check && (
+                    <div>
+                      <span className="text-[var(--muted-foreground)]">
+                        {t("Self-check")}:{" "}
+                      </span>
+                      <span className="whitespace-pre-wrap break-words">
+                        {attempt.self_check}
                       </span>
                     </div>
                   )}
@@ -530,11 +587,18 @@ function RetestPanel({
                     <input
                       type="checkbox"
                       checked={assisted}
-                      disabled={deciding || decision === "close"}
+                      disabled={deciding}
                       onChange={(e) => setAssisted(e.target.checked)}
                     />
                     {t("Learner received assistance during the retest")}
                   </label>
+                  {decision === "close" && assisted && (
+                    <p className="rounded-md bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-400">
+                      {t(
+                        "Assisted answers cannot be closed as independent mastery. Uncheck only if checked by mistake, or choose remediation/diagnostic.",
+                      )}
+                    </p>
+                  )}
                   {assisted && (
                     <label className="block">
                       <span className="mb-1 block text-[var(--muted-foreground)]">
@@ -603,17 +667,12 @@ function RetestPanel({
                   >
                     {deciding ? t("Recording…") : t("Record decision")}
                   </button>
+                  {decisionError && (
+                    <p className="rounded-md bg-red-500/10 px-2 py-1 text-red-600">
+                      {decisionError}
+                    </p>
+                  )}
                 </div>
-              )}
-              {decisionError && (
-                <p className="rounded-md bg-red-500/10 px-2 py-1 text-red-600">
-                  {decisionError}
-                </p>
-              )}
-              {decisionOk && (
-                <p className="rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-700 dark:text-emerald-400">
-                  {decisionOk}
-                </p>
               )}
             </div>
           ))}
@@ -652,7 +711,13 @@ export function GuardianCoachAnswerForm({
   const [evidence, setEvidence] = useState<CoachEvidenceResponse | null>(null);
   const [loadingEvidence, setLoadingEvidence] = useState(false);
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
+  const [evidenceReloadKey, setEvidenceReloadKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const loadedScopeRef = useRef<string>("");
+
+  const handleRetestChanged = useCallback(() => {
+    setEvidenceReloadKey((prev) => prev + 1);
+  }, []);
 
   useEffect(() => {
     const gen = ++requestGen.current;
@@ -713,11 +778,18 @@ export function GuardianCoachAnswerForm({
   useEffect(() => {
     reviewAbort.current?.abort();
     evidenceAbort.current?.abort();
-    setReviewAnswers([]);
-    setReviewHints([]);
-    setIndependentPending(false);
-    setEvidence(null);
-    setEvidenceError(null);
+    const scope = selectedTask
+      ? `${learnerUserId}|${taskKey(selectedTask)}|${selectedTask.status}`
+      : "";
+    const scopeChanged = loadedScopeRef.current !== scope;
+    loadedScopeRef.current = scope;
+    if (scopeChanged) {
+      setReviewAnswers([]);
+      setReviewHints([]);
+      setIndependentPending(false);
+      setEvidence(null);
+      setEvidenceError(null);
+    }
     if (!selectedTask || selectedTask.status === "draft") {
       setLoadingReview(false);
       setLoadingEvidence(false);
@@ -727,7 +799,7 @@ export function GuardianCoachAnswerForm({
     const gen = requestGen.current;
     const controller = new AbortController();
     reviewAbort.current = controller;
-    setLoadingReview(true);
+    if (scopeChanged) setLoadingReview(true);
 
     void getCoachAnswers(
       selectedTask.assignment_ref.id,
@@ -742,16 +814,19 @@ export function GuardianCoachAnswerForm({
       })
       .catch((reason: unknown) => {
         if (gen !== requestGen.current || controller.signal.aborted) return;
+        setIndependentPending(false);
         setError((reason as Error).message);
       })
       .finally(() => {
         if (gen === requestGen.current && !controller.signal.aborted) setLoadingReview(false);
       });
 
-    // Z19 跨会话证据：所选学生+任务锚定同版本 objective_ref，跨该学生多任务只读回查。
+    // Z19/Z20 跨会话证据：所选学生+任务锚定同版本 objective_ref，跨该学生多任务只读回查；
+    // 复测安排/判定后通过 evidenceReloadKey 刷新，保持同代际防过期与 Z19 故障兜底；
+    // 刷新失败时清空旧 evidence，防止历史 close 压掉新读到的 pending=true。
     const evidenceController = new AbortController();
     evidenceAbort.current = evidenceController;
-    setLoadingEvidence(true);
+    if (scopeChanged) setLoadingEvidence(true);
     void getCoachEvidence(
       learnerUserId,
       selectedTask.assignment_ref.id,
@@ -761,9 +836,11 @@ export function GuardianCoachAnswerForm({
       .then((res) => {
         if (gen !== requestGen.current || evidenceController.signal.aborted) return;
         setEvidence(res);
+        setEvidenceError(null);
       })
       .catch((reason: unknown) => {
         if (gen !== requestGen.current || evidenceController.signal.aborted) return;
+        setEvidence(null);
         setEvidenceError((reason as Error).message);
       })
       .finally(() => {
@@ -774,7 +851,7 @@ export function GuardianCoachAnswerForm({
       controller.abort();
       evidenceController.abort();
     };
-  }, [selectedTask, learnerUserId]);
+  }, [selectedTask, learnerUserId, evidenceReloadKey]);
 
   const handleTaskChange = (nextKey: string) => {
     setSelectedKey(nextKey);
@@ -963,7 +1040,8 @@ export function GuardianCoachAnswerForm({
               <div className="font-medium">
                 {t("Confirmed original answer")}
               </div>
-              {(independentPending || Boolean(evidence?.independent_mastery_pending)) && (
+              {(independentPending ||
+                Boolean(evidence && !evidenceError && evidence.independent_mastery_pending)) && (
                 <p className="rounded-md bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-400">
                   {t("Independent mastery pending: this task is not yet verified as mastered independently.")}
                 </p>
@@ -1051,10 +1129,53 @@ export function GuardianCoachAnswerForm({
                       count: evidence.tasks.length,
                     })}
                   </p>
-                  {/* 独立掌握待验横幅在上方回看区按任务展示；跨会话区给固定下一步指引
-                      （界面本地化文案，不透传 API 固定中文）。 */}
+                  {/* Z20：按真实复测投影展示下一步与最近一轮状态（在途/结项/回流/未安排），不再硬编码。 */}
                   <p className="font-medium">
-                    {t("Next step: verify the calculation reasoning and the learner's self-check, then arrange an independent retest.")}
+                    {evidence.retest_state?.active_retest ? (
+                      t(
+                        "Next step: wait for the learner to complete the scheduled independent retest after {{time}}, then record your decision.",
+                        {
+                          time: formatAt(
+                            evidence.retest_state.active_retest.due_at,
+                            i18n.language as Language,
+                          ),
+                        },
+                      )
+                    ) : !evidence.independent_mastery_pending &&
+                      evidence.retest_state?.closed_retest ? (
+                      t(
+                        "Next step: objective closed via delayed independent retest; follow up at the next check if scheduled.",
+                      )
+                    ) : evidence.retest_state?.latest_retest?.decided ? (
+                      evidence.retest_state.latest_retest.next_check_at ? (
+                        t(
+                          "Next step: follow up on {{decision}} and check again at {{time}}.",
+                          {
+                            decision: t(
+                              RETEST_DECISION_LABEL[
+                                evidence.retest_state.latest_retest.decision ?? ""
+                              ] ?? "Decided",
+                            ),
+                            time: formatAt(
+                              evidence.retest_state.latest_retest.next_check_at,
+                              i18n.language as Language,
+                            ),
+                          },
+                        )
+                      ) : (
+                        t("Next step: follow up on {{decision}}.", {
+                          decision: t(
+                            RETEST_DECISION_LABEL[
+                              evidence.retest_state.latest_retest.decision ?? ""
+                            ] ?? "Decided",
+                          ),
+                        })
+                      )
+                    ) : (
+                      t(
+                        "Next step: verify the calculation reasoning and the learner's self-check, then arrange an independent retest.",
+                      )
+                    )}
                   </p>
                   {evidence.retest_state && (
                     <p className="text-[var(--muted-foreground)]">
@@ -1071,10 +1192,44 @@ export function GuardianCoachAnswerForm({
                             ),
                           })}
                         </>
-                      ) : evidence.retest_state.closed_retest ? (
-                        t("A closed retest exists (retest {{id}}); see the retest panel below.", {
-                          id: evidence.retest_state.closed_retest.retest_id,
-                        })
+                      ) : !evidence.independent_mastery_pending &&
+                        evidence.retest_state.closed_retest ? (
+                        <>
+                          {t("A closed retest exists (retest {{id}}); see the retest panel below.", {
+                            id: evidence.retest_state.closed_retest.retest_id,
+                          })}
+                          {evidence.retest_state.closed_retest.next_check_at && (
+                            <>
+                              {" · "}
+                              {t("Next check at")}:{" "}
+                              {formatAt(
+                                evidence.retest_state.closed_retest.next_check_at,
+                                i18n.language as Language,
+                              )}
+                            </>
+                          )}
+                        </>
+                      ) : evidence.retest_state.latest_retest?.decided ? (
+                        <>
+                          {t("Latest retest {{id}}: {{decision}}", {
+                            id: evidence.retest_state.latest_retest.retest_id,
+                            decision: t(
+                              RETEST_DECISION_LABEL[
+                                evidence.retest_state.latest_retest.decision ?? ""
+                              ] ?? "Decided",
+                            ),
+                          })}
+                          {evidence.retest_state.latest_retest.next_check_at && (
+                            <>
+                              {" · "}
+                              {t("Next check at")}:{" "}
+                              {formatAt(
+                                evidence.retest_state.latest_retest.next_check_at,
+                                i18n.language as Language,
+                              )}
+                            </>
+                          )}
+                        </>
                       ) : (
                         t("No delayed retest arranged for this objective yet.")
                       )}
@@ -1143,12 +1298,14 @@ export function GuardianCoachAnswerForm({
                         ) : (
                           task.attempts.map((entry, index) => (
                             <div key={entry.attempt_id} className="space-y-0.5">
-                              {/* 首次作答与订正可分辨：无提示的正确也不据此判独立掌握。 */}
+                              {/* Z20：延迟独立复测按 phase=delayed 标明，不再按序号误贴首次/订正；保留算理与自检。 */}
                               <div>
                                 <span className="font-medium">
-                                  {index === 0
-                                    ? t("First in-app attempt")
-                                    : t("Correction attempt")}
+                                  {entry.phase === "delayed"
+                                    ? t("Independent retest answer")
+                                    : index === 0
+                                      ? t("First in-app attempt")
+                                      : t("Correction attempt")}
                                   :{" "}
                                 </span>
                                 <span>
@@ -1162,6 +1319,14 @@ export function GuardianCoachAnswerForm({
                                 {t("Used at")}:{" "}
                                 {formatAt(entry.at, i18n.language as Language)}
                               </div>
+                              {entry.reasoning && (
+                                <div className="text-[var(--muted-foreground)]">
+                                  {t("Reasoning")}:{" "}
+                                  <span className="whitespace-pre-wrap break-words">
+                                    {entry.reasoning}
+                                  </span>
+                                </div>
+                              )}
                               {entry.correction_reason && (
                                 <div className="text-[var(--muted-foreground)]">
                                   {t("Correction reason: {{text}}", {
@@ -1212,11 +1377,12 @@ export function GuardianCoachAnswerForm({
             </div>
           )}
 
-          {/* Z20 延迟独立复测：与证据区同条件挂载，锚定为当前选中任务。 */}
+          {/* Z20 延迟独立复测：与证据区同条件挂载，锚定为当前选中任务；操作后联动刷新父证据。 */}
           {selectedTask && selectedTask.status !== "draft" && (
             <RetestPanel
               learnerUserId={learnerUserId}
               anchorRef={selectedTask.assignment_ref}
+              onChanged={handleRetestChanged}
             />
           )}
         </div>

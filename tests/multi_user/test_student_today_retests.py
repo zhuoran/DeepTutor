@@ -16,6 +16,7 @@ import json
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 import pytest
@@ -336,3 +337,277 @@ def test_retests_are_isolated_between_students(retest_case):
     assert [r["retest_id"] for r in rb["retests"]] == [b.json()["retest"]["retest_id"]]
     assert _arrange(case, "learner-a", "asg_school", _future(), coach="g2").status_code == 403
     assert _arrange(case, "learner-a", "asg_school", _future(), coach="learner-a").status_code == 403
+
+
+def test_retest_self_check_scoring_contract_and_latest_round_state(retest_case):
+    """Z20 终审修正回归：
+    - POST 安排/判定与 GET 列表的 scoring 统一为对象或 null；
+    - 复测作答保留 self_check（仅清空 correction_reason）且重查可读；
+    - /coach/answers 与 /coach/evidence 共用最新一轮目标状态：close 消除待验，
+      回流呈现 latest_retest，旧 close 不掩盖新一轮在途或回流；
+    - 混用时区偏移（+08:00 早于 +00:00）下，按真实时间戳判最近一次答错拒 close；
+    - 复测任务本身记录干预时拒 close。
+    """
+    case = retest_case
+    client, h = case["client"], case["h"]
+    learner, coach = h("learner-a"), h("g1")
+
+    # 1. 安排响应 scoring 为对象（非 JSON 字符串）
+    arranged = _arrange(case, "learner-a", "asg_school", _future(1))
+    assert arranged.status_code == 200, arranged.text
+    arr_body = arranged.json()
+    assert isinstance(arr_body["retest"]["scoring"], dict)
+    assert arr_body["retest"]["scoring"]["criteria"]
+    ref = arr_body["assignment_ref"]
+    rt1_id = arr_body["retest"]["retest_id"]
+
+    # 2. 复测作答保留 self_check，清空 correction_reason
+    time.sleep(1.2)
+    opened = client.post("/api/student-today/items", json={"assignment_ref": ref}, headers=learner).json()
+    sha = opened["binding"]["content_manifest_sha256"]
+    sub = client.post("/api/student-today/submit", json={
+        "assignment_ref": ref, "attempt_id": "att_sc_1",
+        "content_manifest_sha256": sha, "item": RC_ITEM, "answer": "60",
+        "reasoning": "先算15×40=600再缩小10倍得60",
+        "self_check": "用1.5×40≈60估算复核一致",
+        "correction_reason": "复测应忽略此字段",
+    }, headers=learner)
+    assert sub.status_code == 200, sub.text
+    rev = client.get("/api/student-today/review", params={
+        "assignment_id": ref["id"], "assignment_version": ref["version"]}, headers=learner).json()
+    assert rev["attempts"][-1]["self_check"] == "用1.5×40≈60估算复核一致"
+    assert rev["attempts"][-1]["correction_reason"] is None
+
+    # 3. 结项后 /coach/answers 与 /coach/evidence 同步 pending=False，且判定响应 scoring 为对象
+    closed = client.post("/api/student-today/coach/retests/decision", json={
+        "learner_user_id": case["uid_of"]("learner-a"), "retest_id": rt1_id,
+        "decision": "close", "assisted": False, "reasoning_confirmed": True,
+        "reasoning_note": "按评分要点确认",
+    }, headers=coach)
+    assert closed.status_code == 200, closed.text
+    assert isinstance(closed.json()["retest"]["scoring"], dict)
+    ans = client.get("/api/student-today/coach/answers", params={
+        "assignment_id": "asg_school", "assignment_version": 1}, headers=coach).json()
+    ev = client.get("/api/student-today/coach/evidence", params={
+        "learner_user_id": case["uid_of"]("learner-a"),
+        "assignment_id": "asg_school", "assignment_version": 1}, headers=coach).json()
+    assert ans["independent_mastery_pending"] is False
+    assert ev["independent_mastery_pending"] is False
+    assert ev["retest_state"]["latest_retest"]["decision"] == "close"
+
+    # 4. 混用时区 + 历史 close 不掩盖新一轮 + 台账干预阻 close
+    #    直接对同一目标模拟第二轮复测（新任务 + 新复测行）验证最新轮覆盖旧 close 与时区排序
+    t_base = datetime.now(timezone.utc) + timedelta(seconds=2)
+    t_early_plus8 = (t_base + timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+    t_late_utc = (t_base + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    ref2 = {"id": "asg_retest_tz_probe", "version": 1}
+    seed_ledger(case["db"], "stu_A", ["asg_retest_tz_probe"], objective=case["objective"], issue=True)
+    with ledger_core.connection(str(case["db"]), write=True) as db:
+        db.execute(
+            "INSERT INTO retests (retest_id, student_id, anchor_ref, objective_ref, assignment_ref, "
+            "item_ref, family_id, stem, scoring, package_root, package_manifest_sha256, "
+            "engineering_fixture, due_at, note, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, '', 'coach', ?)",
+            ("rt_tz_2", "stu_A", ledger_core.canonical({"id": "asg_school", "version": 1}),
+             ledger_core.canonical(case["objective"]), ledger_core.canonical(ref2),
+             ledger_core.canonical({"id": "rc_tz", "version": 1}), "fam_tz_hist", "1.2×50=____",
+             "null", "/tmp/none", "0" * 64, t_base.isoformat(),
+             (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()),
+        )
+    # 新一轮在途：旧 close 不再掩盖，/coach/answers 与 /coach/evidence 均恢复 pending=True
+    assert client.get("/api/student-today/coach/answers", params={
+        "assignment_id": "asg_school", "assignment_version": 1}, headers=coach).json()["independent_mastery_pending"] is True
+    ev_active = client.get("/api/student-today/coach/evidence", params={
+        "learner_user_id": case["uid_of"]("learner-a"),
+        "assignment_id": "asg_school", "assignment_version": 1}, headers=coach).json()
+    assert ev_active["independent_mastery_pending"] is True
+    assert ev_active["retest_state"]["active_retest"]["retest_id"] == "rt_tz_2"
+    assert ev_active["retest_state"]["closed_retest"] is None
+
+    # 较早 +08:00 答对，较晚 +00:00 答错 -> 按真实时间应拒 close
+    ledger_core.append_event(str(case["db"]), {
+        "schema_version": 1, "event_id": "ev_tz_ip", "student_id": "stu_A",
+        "assignment_ref": ref2, "at": t_early_plus8,
+        "actor": {"kind": "student", "id": "stu_A"}, "event_type": "state_changed",
+        "payload": {"from_status": "issued", "to_status": "in_progress", "reason": "tz"},
+    })
+    ledger_core.append_event(str(case["db"]), {
+        "schema_version": 1, "event_id": "ev_tz_a1", "student_id": "stu_A",
+        "assignment_ref": ref2, "at": t_early_plus8,
+        "actor": {"kind": "student", "id": "stu_A"}, "event_type": "attempt_recorded",
+        "payload": {
+            "started_at": t_early_plus8, "ended_at": t_early_plus8,
+            "attempt_id": "att_tz_early_ok", "item_ref": {"id": "rc_tz", "version": 1},
+            "phase": "delayed", "result": "correct", "response_ref": "legacy_tz_1",
+        },
+    })
+    ledger_core.append_event(str(case["db"]), {
+        "schema_version": 1, "event_id": "ev_tz_a2", "student_id": "stu_A",
+        "assignment_ref": ref2, "at": t_late_utc,
+        "actor": {"kind": "student", "id": "stu_A"}, "event_type": "attempt_recorded",
+        "payload": {
+            "started_at": t_late_utc, "ended_at": t_late_utc,
+            "attempt_id": "att_tz_late_bad", "item_ref": {"id": "rc_tz", "version": 1},
+            "phase": "delayed", "result": "incorrect", "response_ref": "legacy_tz_2",
+        },
+    })
+    bad_close = client.post("/api/student-today/coach/retests/decision", json={
+        "learner_user_id": case["uid_of"]("learner-a"), "retest_id": "rt_tz_2",
+        "decision": "close", "assisted": False, "reasoning_confirmed": True,
+    }, headers=coach)
+    assert bad_close.status_code == 409
+    assert bad_close.json()["detail"]["code"] == "retest_attempt_incorrect"
+
+    # 即使之后再答对，但任务记录过干预，仍阻 close
+    t_latest_utc = (t_base + timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    ledger_core.append_event(str(case["db"]), {
+        "schema_version": 1, "event_id": "ev_tz_int", "student_id": "stu_A",
+        "assignment_ref": ref2, "at": t_latest_utc,
+        "actor": {"kind": "human", "id": "coach_1"}, "event_type": "intervention_recorded",
+        "payload": {
+            "started_at": t_latest_utc, "ended_at": t_latest_utc,
+            "intervention_id": "int_retest_help", "attempt_id": None,
+            "kind": "strategy", "trigger": "coach_help", "content_ref": "note", "next_action": "guided",
+        },
+    })
+    ledger_core.append_event(str(case["db"]), {
+        "schema_version": 1, "event_id": "ev_tz_a3", "student_id": "stu_A",
+        "assignment_ref": ref2, "at": t_latest_utc,
+        "actor": {"kind": "student", "id": "stu_A"}, "event_type": "attempt_recorded",
+        "payload": {
+            "started_at": t_latest_utc, "ended_at": t_latest_utc,
+            "attempt_id": "att_tz_latest_ok", "item_ref": {"id": "rc_tz", "version": 1},
+            "phase": "delayed", "result": "correct", "response_ref": "legacy_tz_3",
+        },
+    })
+    assisted_close = client.post("/api/student-today/coach/retests/decision", json={
+        "learner_user_id": case["uid_of"]("learner-a"), "retest_id": "rt_tz_2",
+        "decision": "close", "assisted": False, "reasoning_confirmed": True,
+    }, headers=coach)
+    assert assisted_close.status_code == 409
+    assert assisted_close.json()["detail"]["code"] == "assisted_not_independent"
+
+    # 改判 remediate 后 latest_retest 准确呈现回流与下次检查时间，不再说未安排
+    next_chk = _future(86400)
+    rem = client.post("/api/student-today/coach/retests/decision", json={
+        "learner_user_id": case["uid_of"]("learner-a"), "retest_id": "rt_tz_2",
+        "decision": "remediate", "assisted": True, "assistance_note": "教练口头提示估算",
+        "reasoning_confirmed": False, "next_check_at": next_chk,
+    }, headers=coach)
+    assert rem.status_code == 200, rem.text
+    ev_rem = client.get("/api/student-today/coach/evidence", params={
+        "learner_user_id": case["uid_of"]("learner-a"),
+        "assignment_id": "asg_school", "assignment_version": 1}, headers=coach).json()
+    assert ev_rem["independent_mastery_pending"] is True
+    assert ev_rem["retest_state"]["latest_retest"]["decision"] == "remediate"
+    assert ev_rem["retest_state"]["latest_retest"]["next_check_at"] == next_chk
+
+
+def test_retest_candidates_exclude_history_family_cross_version_and_non_numeric(
+    retest_case, env, tmp_path
+):
+    """候选扫描与安排：
+    - 合并历史 retests.family_id（旧题不在当前包时仍排除同题族）；
+    - 已曝光题号跨版本（v2）也排除；
+    - 过滤非数值题（有 options/figures 或非十进制答案），安排直连同步拒 409。
+    """
+    case = retest_case
+    client, coach = case["client"], case["h"]("g1")
+    reg = json.loads(env["registry"].read_text(encoding="utf-8"))
+    pkg = Path(reg["entries"][0]["package_root"])
+
+    # 先让 stu_A 用掉 RC_ITEM（v1, fam_fixture_rc）并判 absent 释放锚定
+    arr = _arrange(case, "learner-a", "asg_school", _future(3600))
+    assert arr.status_code == 200, arr.text
+    dec = client.post("/api/student-today/coach/retests/decision", json={
+        "learner_user_id": case["uid_of"]("learner-a"),
+        "retest_id": arr.json()["retest"]["retest_id"],
+        "decision": "absent", "assisted": False, "reasoning_confirmed": False,
+        "next_check_at": _future(7200),
+    }, headers=coach)
+    assert dec.status_code == 200, dec.text
+
+    # 替换新包：移除原 RC_ITEM v1，放入：
+    # 1) 同题号 v2（换题族）-> 应被跨版本题号排除
+    # 2) 新题号但复用历史 family_id="fam_fixture_rc" -> 应被历史 retests.family_id 排除
+    # 3) 选择题（含 options，非数值）-> 应被数值入口过滤
+    # 4) 合格数值新题 rc_valid -> 唯一可选
+    item_path = pkg / "items.csv"
+    rows = list(csv.DictReader(item_path.open(newline="", encoding="utf-8")))
+    base = dict(rows[0])
+    extra = [
+        {"id": RC_ITEM["id"], "version": "2", "family_id": "fam_other_v2",
+         "stem": "1.6×40=____", "options": "{}", "answer": "64"},
+        {"id": "rc_same_hist_fam", "version": "1", "family_id": "fam_fixture_rc",
+         "stem": "1.7×40=____", "options": "{}", "answer": "68"},
+        {"id": "rc_mcq", "version": "1", "family_id": "fam_mcq",
+         "stem": "选出1.5×40的积", "options": json.dumps({"A": "6", "B": "60"}), "answer": "B"},
+        {"id": "rc_valid", "version": "1", "family_id": "fam_valid",
+         "stem": "1.8×40=____", "options": "{}", "answer": "72"},
+    ]
+    kept = [rows[0]]
+    teacher = json.loads((pkg / "teacher_answers.json").read_text(encoding="utf-8"))
+    reviews = [r for r in json.loads((pkg / "reviews.json").read_text(encoding="utf-8"))
+               if r["item_ref"] != RC_ITEM]
+    status = [s for s in json.loads((pkg / "status_events.json").read_text(encoding="utf-8"))
+              if s["subject_ref"] != RC_ITEM]
+    teacher.pop(RC_KEY, None)
+    for idx, spec in enumerate(extra, start=1):
+        row = dict(base)
+        ak = f"{spec['id']}_v{spec['version']}"
+        row.update({
+            "id": spec["id"], "version": spec["version"], "family_id": spec["family_id"],
+            "source_locator": f"extra {idx}", "stem": spec["stem"],
+            "options": spec["options"], "figures": "[]",
+            "uses": json.dumps(["reserved_check"]), "answer_key": ak,
+        })
+        kept.append(row)
+        teacher[ak] = {"answer": spec["answer"], "solution": "算理说明"}
+        ref_obj = {"id": spec["id"], "version": int(spec["version"])}
+        rev_id = f"rev_extra_{idx}"
+        reviews.append({
+            "id": rev_id, "item_ref": ref_obj,
+            "actor": {"kind": "human", "id": "reviewer_fixture"},
+            "at": "2026-11-21T17:00:00+08:00",
+            "checks": {"source": "pass", "edition": "pass", "completeness": "pass", "answer_method": "pass"},
+            "findings": ["extra fixture"],
+        })
+        status.append({
+            "event_id": f"sev_extra_{idx}", "subject_ref": ref_obj, "event_type": "approved",
+            "actor": {"kind": "human", "id": "reviewer_fixture"},
+            "at": "2026-11-21T18:00:00+08:00", "reason": "extra fixture approve",
+            "supersedes_event_id": None, "evidence_refs": [rev_id], "scope_uses": ["reserved_check"],
+        })
+    _rewrite_csv(item_path, kept)
+    (pkg / "teacher_answers.json").write_text(json.dumps(teacher, ensure_ascii=False), encoding="utf-8")
+    (pkg / "reviews.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
+    (pkg / "status_events.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
+    manifest = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+    for name in list(manifest["files"]):
+        manifest["files"][name] = hashlib.sha256((pkg / name).read_bytes()).hexdigest()
+    (pkg / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    new_sha = hashlib.sha256((pkg / "manifest.json").read_bytes()).hexdigest()
+    for entry in reg["entries"]:
+        entry["package_manifest_sha256"] = new_sha
+    _write_registry(env, reg["entries"])
+
+    scan = client.get("/api/student-today/coach/retests/candidates", params={
+        "learner_user_id": case["uid_of"]("learner-a"),
+        "assignment_id": "asg_school", "assignment_version": 1}, headers=coach)
+    assert scan.status_code == 200, scan.text
+    assert [c["item_ref"] for c in scan.json()["candidates"]] == [{"id": "rc_valid", "version": 1}]
+    # 直连安排被过滤项均拒 409
+    for rejected in (
+        {"id": RC_ITEM["id"], "version": 2},
+        {"id": "rc_same_hist_fam", "version": 1},
+        {"id": "rc_mcq", "version": 1},
+    ):
+        resp = _arrange(case, "learner-a", "asg_school", _future(3600), item=rejected)
+        assert resp.status_code == 409 and resp.json()["detail"]["code"] == "retest_candidate_not_available"
+    # 学生 B 未曝光 RC_ITEM v2 与 fam_fixture_rc，仅排除非数值题 rc_mcq
+    scan_b = client.get("/api/student-today/coach/retests/candidates", params={
+        "learner_user_id": case["uid_of"]("learner-b"),
+        "assignment_id": "asg_b", "assignment_version": 1}, headers=coach).json()
+    b_ids = {c["item_ref"]["id"] for c in scan_b["candidates"]}
+    assert b_ids == {RC_ITEM["id"], "rc_same_hist_fam", "rc_valid"}
+    assert "rc_mcq" not in b_ids

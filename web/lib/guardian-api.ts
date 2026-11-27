@@ -167,8 +167,10 @@ export interface CoachAttemptEntry {
   result: string;
   item_ref: CoachRef;
   at: string;
+  phase?: string;
   correction_reason: string | null;
   self_check: string | null;
+  reasoning?: string | null;
 }
 
 export interface CoachEvidenceTask {
@@ -249,9 +251,9 @@ export interface RetestRow {
   created_at: string;
   decision: string | null;
   assisted: boolean | null;
-  assistance_note: string;
+  assistance_note: string | null;
   reasoning_confirmed: boolean | null;
-  reasoning_note: string;
+  reasoning_note: string | null;
   next_check_at: string | null;
   decided_by: string | null;
   decided_at: string | null;
@@ -288,6 +290,14 @@ export interface RetestState {
   closed_retest: {
     retest_id: string;
     decided_at: string;
+    next_check_at: string | null;
+  } | null;
+  latest_retest?: {
+    retest_id: string;
+    decision: string | null;
+    decided: boolean;
+    due_at: string;
+    decided_at: string | null;
     next_check_at: string | null;
   } | null;
 }
