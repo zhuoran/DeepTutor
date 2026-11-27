@@ -13,6 +13,9 @@
 - 回看：授权教练按任务回看已确认原答（含版本与摘要）；学生/其他教练不可见。
 - 跨会话证据（Z19）：授权教练以已下发任务锚定同目标，跨任务只读聚合
   原答/作答/提示（service 层聚合）；无自动掌握判定。
+- 延迟独立复测（Z20）：候选扫描（锚定条件/保留验收池/曝光排除）与安排、判定、
+  回看全部下沉 service；安排与判定各为单事务（台账事件 + retests 行同生共死）。
+  受助/缺席不能结项、仅数值对不自动结项由服务端规则强制，不依赖前端。
 """
 from __future__ import annotations
 
@@ -32,10 +35,23 @@ from deeptutor.student_today import ledger_core
 from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
 from deeptutor.student_today.service import (
     COACH_ANSWERS_TABLE as _TABLE,
+    RegistryConfigError,
+    RetestBlocked,
+    active_retest_for_anchor,
+    arrange_retest,
     coach_answer_content_sha as _content_sha,
     coach_answer_row as _confirmed_row,
+    coach_retest_list,
+    load_registry,
+    objective_retest_state,
     objective_task_evidence,
     project_hints,
+    record_retest_outcome,
+    retest_anchor_blockers,
+    retest_anchor_view,
+    retest_candidates,
+    retest_coach_view,
+    resolve_content_snapshot,
     was_issued,
 )
 
@@ -59,6 +75,41 @@ class AnswerRecord(BaseModel):
     stem: str = Field(min_length=1, max_length=_MAX_TEXT)
     answer: str = Field(min_length=1, max_length=128)
     grading_note: str = Field(default="", max_length=_MAX_TEXT)
+
+
+class RetestArrangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    learner_user_id: str = Field(min_length=1, max_length=128)
+    anchor_ref: _Ref
+    item_ref: _Ref
+    due_at: str = Field(min_length=10, max_length=64)  # 教练明确给出；格式由 service 校验
+    note: str = Field(default="", max_length=_MAX_TEXT)
+
+
+class RetestDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    learner_user_id: str = Field(min_length=1, max_length=128)
+    retest_id: str = Field(pattern=_ID)
+    decision: str = Field(pattern=r"^(close|remediate|diagnose|absent)$")
+    assisted: bool
+    assistance_note: str = Field(default="", max_length=_MAX_TEXT)
+    reasoning_confirmed: bool
+    reasoning_note: str = Field(default="", max_length=_MAX_TEXT)
+    next_check_at: str | None = Field(default=None, max_length=64)
+
+
+def _learner_student(coach_id: str, learner_user_id: str) -> str:
+    """Z20 共用授权：guardians 真实关系 + learner 的 student_today 绑定。"""
+    if not guardian_can_access(coach_id, learner_user_id, "assign_materials"):
+        raise _err(403, "not_authorized", "当前教练未负责该学生。")
+    try:
+        binding = load_binding(binding_path_from_env())
+    except BindingConfigError:
+        raise _err(503, "binding_config_error", "绑定配置异常。") from None
+    student_id = binding.get(learner_user_id)
+    if student_id is None:
+        raise _err(404, "learner_unbound", "该学员未绑定模拟学生。")
+    return student_id
 
 
 def _coach(payload) -> str:
@@ -306,15 +357,203 @@ def coach_evidence(
                 raise _err(404, "objective_missing", "锚定任务缺少学习目标，无法跨会话回查。")
             # 跨任务聚合（筛选/排序/原答行）下沉 service.objective_task_evidence。
             task_evidence = objective_task_evidence(db, tasks, student_id, objective_ref)
+            # Z20：目标级独立掌握状态由复测判定驱动（close=结项；受助答对/无提示仍非独立证据）。
+            retest_state = objective_retest_state(db, student_id, objective_ref)
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "跨会话证据暂不可用。") from None
-    # Z19：台账原始事实跨会话只读聚合；受助答对/无提示的正确均非独立证据，待验恒真。
+    pending = retest_state["independent_mastery_pending"]
+    if not pending:
+        next_step = "已按延迟独立复测达标结项；按下次检查时间跟踪保持。"
+    elif retest_state["active_retest"] is not None:
+        active = retest_state["active_retest"]
+        next_step = f"复测在途（{active['retest_id']}，到期 {active['due_at']}），到期后独立作答再判定。"
+    else:
+        next_step = "核对算理与自检，再安排独立复测。"
     return {
         "learner_user_id": learner_user_id,
         "student_ref": {"id": student_id, "version": 0},
         "objective_ref": dict(objective_ref),
         "tasks": task_evidence,
-        "independent_mastery_pending": True,
-        "next_step": "核对算理与自检，再安排独立复测。",
+        "independent_mastery_pending": pending,
+        "next_step": next_step,
+        "retest_state": {
+            "active_retest": retest_state["active_retest"],
+            "closed_retest": retest_state["closed_retest"],
+        },
         "engineering_simulation": True,
     }
+
+
+@router.get("/student-today/coach/retests/candidates")
+def coach_retest_candidates(
+    learner_user_id: str = Query(min_length=1, max_length=128),
+    assignment_id: str = Query(pattern=_ID), assignment_version: int = Query(1, gt=0),
+    payload=Depends(require_auth),
+) -> dict:
+    """Z20 候选扫描（只读）：锚定独立条件 → 保留验收池中同目标、未曝光、已批准的题。
+
+    缺依据（待人工批准）以 pending_count 呈现，不替人工批准；在途复计入 blockers。
+    """
+    coach_id = _coach(payload)
+    student_id = _learner_student(coach_id, learner_user_id)
+    ref = {"id": assignment_id, "version": assignment_version}
+    try:
+        with ledger_core.connection(_db_path()) as db:
+            tasks, _ = ledger_core.replay(db)
+            anchor = tasks.get(ledger_core.task_key(student_id, ref))
+            if anchor is None:
+                raise _err(404, "anchor_not_found", "锚定任务不存在或不属于该学生。")
+            blockers = retest_anchor_blockers(anchor)
+            active = active_retest_for_anchor(db, student_id, ref)
+            if active is not None:
+                blockers.append({
+                    "code": "retest_in_progress",
+                    "message": f"该锚定已有在途复测（{active['retest_id']}，到期 {active['due_at']}），请先判定其结果。",
+                })
+            if blockers:
+                return {
+                    "state": "blocked",
+                    "learner_user_id": learner_user_id,
+                    "student_ref": {"id": student_id, "version": 0},
+                    "anchor": {
+                        "assignment_ref": dict(anchor["assignment_ref"]),
+                        "objective_ref": dict((anchor.get("definition") or {}).get("objective_ref") or {}),
+                        "status": anchor["status"],
+                        "school_answer_present": anchor.get("coach_answer") is not None,
+                        "hint_count": len(anchor.get("interventions") or {}),
+                    },
+                    "blockers": blockers,
+                    "candidates": [],
+                    "pending_count": 0,
+                    "engineering_simulation": True,
+                }
+            try:
+                registry = load_registry(os.environ.get("STUDENT_TODAY_REGISTRY") or None)
+            except RegistryConfigError:
+                raise _err(503, "registry_config_error", "内容注册异常。") from None
+            entry = registry.get((ref["id"], anchor["task_digest"]))
+            if entry is None or entry.get("engineering_fixture") is not True:
+                raise _err(409, "anchor_content_not_registered", "锚定内容未注册为工程模拟。")
+            state, code, snapshot = resolve_content_snapshot(
+                entry, anchor["definition"]["learning_content_refs"],
+                anchor["definition"]["objective_ref"], "learning",
+            )
+            if state != "ready":
+                raise _err(409, "anchor_content_not_ready", f"锚定内容未就绪（{code}）。")
+            candidates, pending = retest_candidates(db, tasks, student_id, anchor, snapshot)
+            anchor_view = retest_anchor_view(anchor, snapshot)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "候选扫描暂不可用。") from None
+    return {
+        "state": "ready",
+        "learner_user_id": learner_user_id,
+        "student_ref": {"id": student_id, "version": 0},
+        "anchor": anchor_view,
+        "blockers": [],
+        "candidates": candidates,
+        "pending_count": pending,
+        "engineering_simulation": True,
+    }
+
+
+@router.post("/student-today/coach/retests")
+def arrange_retest_route(body: RetestArrangeRequest, payload=Depends(require_auth)) -> dict:
+    """Z20 安排：台账事件（建任务+下发）与 retests 行同事务；任一步失败整体回滚。"""
+    coach_id = _coach(payload)
+    student_id = _learner_student(coach_id, body.learner_user_id)
+    try:
+        registry = load_registry(os.environ.get("STUDENT_TODAY_REGISTRY") or None)
+    except RegistryConfigError:
+        raise _err(503, "registry_config_error", "内容注册异常。") from None
+    try:
+        with ledger_core.connection(_db_path(), write=True) as db:
+            tasks, _ = ledger_core.replay(db)
+            result = arrange_retest(
+                db, tasks, student_id, coach_id, body.anchor_ref.model_dump(),
+                body.item_ref.model_dump(), body.due_at, body.note or "", registry,
+            )
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "复测安排未能保存，请重试。") from None
+    except RetestBlocked as exc:
+        raise _err(exc.status, exc.code, exc.message) from None
+    except HTTPException:
+        raise  # 业务拒绝原样放行
+    except Exception:  # 中途失败：事务已由连接上下文回滚，无半条记录
+        raise _err(500, "internal_error", "复测安排未完成，请重试。") from None
+    return {
+        "retest": retest_coach_view(result["retest"]),
+        "assignment_ref": dict(result["retest"]["assignment_ref"]),
+        "engineering_simulation": True,
+    }
+
+
+@router.get("/student-today/coach/retests")
+def coach_retests(
+    learner_user_id: str = Query(min_length=1, max_length=128),
+    payload=Depends(require_auth),
+) -> dict:
+    """Z20 教练复测列表（只读）：含在途/已判定、作答史、评分要点与下次检查时间。"""
+    coach_id = _coach(payload)
+    student_id = _learner_student(coach_id, learner_user_id)
+    try:
+        with ledger_core.connection(_db_path()) as db:
+            tasks, _ = ledger_core.replay(db)
+            retests = coach_retest_list(db, tasks, student_id)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "复测列表暂不可用。") from None
+    return {
+        "state": "ready" if retests else "empty",
+        "learner_user_id": learner_user_id,
+        "student_ref": {"id": student_id, "version": 0},
+        "retests": retests,
+        "engineering_simulation": True,
+    }
+
+
+@router.post("/student-today/coach/retests/decision")
+def decide_retest(body: RetestDecisionRequest, payload=Depends(require_auth)) -> dict:
+    """Z20 判定：close 须独立答对+算理确认；回流须约下次检查；幂等=同内容重复提交。"""
+    coach_id = _coach(payload)
+    student_id = _learner_student(coach_id, body.learner_user_id)
+    try:
+        with ledger_core.connection(_db_path(), write=True) as db:
+            tasks, _ = ledger_core.replay(db)
+            result = record_retest_outcome(
+                db, tasks, student_id, coach_id, body.retest_id, body.decision,
+                body.assisted, body.assistance_note or "", body.reasoning_confirmed,
+                body.reasoning_note or "", body.next_check_at,
+            )
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "判定未能保存，请重试。") from None
+    except RetestBlocked as exc:
+        raise _err(exc.status, exc.code, exc.message) from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise _err(500, "internal_error", "判定未完成，请重试。") from None
+    return {
+        "retest": retest_coach_view(result["retest"]),
+        "duplicate": result["duplicate"],
+        "engineering_simulation": True,
+    }
+
+
+@router.get("/student-today/coach/retests/evidence")
+def coach_retest_evidence(
+    learner_user_id: str = Query(min_length=1, max_length=128),
+    retest_id: str = Query(pattern=_ID),
+    payload=Depends(require_auth),
+) -> dict:
+    """Z20 单次复测回看（只读）：题面/评分要点/作答史/提示（复测应为空）/判定与下次检查。"""
+    coach_id = _coach(payload)
+    student_id = _learner_student(coach_id, learner_user_id)
+    try:
+        with ledger_core.connection(_db_path()) as db:
+            tasks, _ = ledger_core.replay(db)
+            retests = coach_retest_list(db, tasks, student_id)
+    except ledger_core.LedgerError:
+        raise _err(503, "ledger_error", "复测回看暂不可用。") from None
+    found = next((row for row in retests if row["retest_id"] == retest_id), None)
+    if found is None:
+        raise _err(404, "retest_not_found", "复测记录不存在或不属于该学生。")
+    return {**found, "engineering_simulation": True}

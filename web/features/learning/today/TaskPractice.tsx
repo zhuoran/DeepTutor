@@ -29,6 +29,8 @@ type Attempt = {
   result: string;
   correction_reason?: string | null;
   self_check?: string | null;
+  phase?: string;
+  reasoning?: string | null;
 };
 type ReviewBody = {
   attempts: Attempt[];
@@ -51,6 +53,7 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
   const [answer, setAnswer] = useState("");
   const [correctionReason, setCorrectionReason] = useState("");
   const [selfCheck, setSelfCheck] = useState("");
+  const [reasoning, setReasoning] = useState("");
   const [result, setResult] = useState<string | null>(null);
   const [hintText, setHintText] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -58,6 +61,8 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
   const pending = useRef<AbortController | null>(null);
   const submission = useRef<{ payload: string; id: string } | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
+  // Z20 复测任务：无提示，独立作答后必写算理（后端 422 兜底不变，这里提前给门）。
+  const isRetest = task.retest !== undefined;
 
   const request = async <T,>(path: string, accept: (body: T) => void, body?: object) => {
     if (pending.current) return;
@@ -93,6 +98,7 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
     setAnswer("");
     setCorrectionReason("");
     setSelfCheck("");
+    setReasoning("");
     setResult(null);
     // 开题读回已持久保存的提示（重登后可继续订正）；未保存过则不展示任何帮助。
     setHintText(data.hints.length > 0 ? data.hints[data.hints.length - 1].text : null);
@@ -112,7 +118,11 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
 
   const submit = () => {
     if (!opened || !answer.trim() || pending.current) return;
-    const response = { answer, correction_reason: correctionReason.trim() || null, self_check: selfCheck.trim() || null };
+    if (isRetest && !reasoning.trim()) return;
+    // 复测只交算理（服务端强制 correction_reason=self_check=None）；学练交订正/自检。
+    const response = isRetest
+      ? { answer, reasoning: reasoning.trim() || null }
+      : { answer, correction_reason: correctionReason.trim() || null, self_check: selfCheck.trim() || null };
     const payload = JSON.stringify(response);
     if (submission.current?.payload !== payload) submission.current = { payload, id: crypto.randomUUID() };
     const { id, version } = opened.item;
@@ -165,7 +175,7 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
       {opened && (
         <form className="space-y-2" onSubmit={event => { event.preventDefault(); void submit(); }}>
           <p>{opened.item.stem}</p>
-          {hintText === null ? (
+          {!isRetest && (hintText === null ? (
             <button type="button" className={BUTTON}
               // 首次未提交前禁用（服务端 hint_requires_attempt 校验兜底不变）；
               // task.attempt_count 为任务卡快照，result 非空=本次会话已提交过。
@@ -178,6 +188,9 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
               {t("Hint (level {{level}})", { level: 1 })}
               <span className="whitespace-pre-wrap break-words">{hintText}</span>
             </p>
+          ))}
+          {isRetest && (
+            <p role="note">{t("Independent retest: no hints. Answer on your own, then explain your reasoning.")}</p>
           )}
           <label className="flex flex-wrap items-center gap-2">
             {t("Your answer")}
@@ -191,17 +204,28 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
               onChange={event => setAnswer(event.target.value)}
             />
           </label>
-          <label className="block">
-            {t("Correction reason (optional)")}
-            <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={correctionReason}
-              disabled={busy || result !== null} onChange={event => setCorrectionReason(event.target.value)} />
-          </label>
-          <label className="block">
-            {t("Self-check (optional)")}
-            <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={selfCheck}
-              disabled={busy || result !== null} onChange={event => setSelfCheck(event.target.value)} />
-          </label>
-          <button type="submit" className={BUTTON} disabled={busy || result !== null || !answer.trim()}>
+          {isRetest ? (
+            <label className="block">
+              {t("Explain your reasoning (required)")}
+              <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={reasoning}
+                disabled={busy || result !== null} onChange={event => setReasoning(event.target.value)} />
+            </label>
+          ) : (
+            <>
+              <label className="block">
+                {t("Correction reason (optional)")}
+                <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={correctionReason}
+                  disabled={busy || result !== null} onChange={event => setCorrectionReason(event.target.value)} />
+              </label>
+              <label className="block">
+                {t("Self-check (optional)")}
+                <textarea className={NOTE} rows={2} maxLength={MAX_NOTE_LENGTH} value={selfCheck}
+                  disabled={busy || result !== null} onChange={event => setSelfCheck(event.target.value)} />
+              </label>
+            </>
+          )}
+          <button type="submit" className={BUTTON}
+            disabled={busy || result !== null || !answer.trim() || (isRetest && !reasoning.trim())}>
             {t("Submit")}
           </button>
           {result && <p role="status">{outcome(result)}</p>}
@@ -216,8 +240,10 @@ export default function TaskPractice({ task, workspace, onSubmitted }: {
             {history.attempts.map(attempt => (
               <li key={attempt.attempt_id}>
                 {t("Your answer")}: {attempt.answer ?? t("Unknown")} · {outcome(attempt.result)}
+                {attempt.phase === "delayed" && <> · {t("Independent retest answer")}</>}
                 {attempt.correction_reason && <p>{t("Correction reason")}: <span className="whitespace-pre-wrap break-words">{attempt.correction_reason}</span></p>}
                 {attempt.self_check && <p>{t("Self-check")}: <span className="whitespace-pre-wrap break-words">{attempt.self_check}</span></p>}
+                {attempt.reasoning && <p>{t("Reasoning")}: <span className="whitespace-pre-wrap break-words">{attempt.reasoning}</span></p>}
               </li>
             ))}
           </ul>

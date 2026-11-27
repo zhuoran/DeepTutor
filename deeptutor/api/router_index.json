@@ -1,5 +1,5 @@
 {
-  "fingerprint": "c14ac637d4e3250ab4a7dc226d9454807d6c874c0b3fd04650c95988da6bc965",
+  "fingerprint": "376b7c3bc1f739cafdb07f0aa9a911fc047a3817a35c8de21dc61b25a93e7c4c",
   "routers": {
     "deeptutor.api.routers.auth:router": [
       {
@@ -1562,6 +1562,46 @@
       {
         "path": "/student-today/coach/evidence",
         "name": "coach_evidence",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/retests/candidates",
+        "name": "coach_retest_candidates",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/retests",
+        "name": "arrange_retest_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/student-today/coach/retests",
+        "name": "coach_retests",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/retests/decision",
+        "name": "decide_retest",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/student-today/coach/retests/evidence",
+        "name": "coach_retest_evidence",
         "kind": "http",
         "methods": [
           "GET"

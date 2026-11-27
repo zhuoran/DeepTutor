@@ -1,18 +1,25 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
+  arrangeRetest,
+  decideRetest,
   getCoachAnswers,
   getCoachEvidence,
   getCoachTasks,
+  getRetestCandidates,
+  listRetests,
   recordCoachAnswer,
   type CoachAnswerEntry,
   type CoachEvidenceResponse,
   type CoachHintEntry,
+  type CoachRef,
   type CoachTaskItem,
   type RecordCoachAnswerResult,
+  type RetestCandidatesResponse,
+  type RetestRow,
 } from "@/lib/guardian-api";
 import { formatDate, type Language } from "@/lib/datetime";
 
@@ -37,6 +44,573 @@ function formatAt(value: string, lang: Language): string {
         hour: "2-digit",
         minute: "2-digit",
       });
+}
+
+const RETEST_DECISION_LABEL: Record<string, string> = {
+  close: "Close (mastered independently)",
+  remediate: "Remediation needed",
+  diagnose: "Diagnostic needed",
+  absent: "Absent (no independent answer)",
+};
+
+// Z20 延迟独立复测：候选扫描 → 安排（明确到期时间）→ 判定（结项/补练/补诊断/缺席）。
+// 列表行来自真实后端（含 delayed 作答史与评分要点）；界面只呈现与提交，
+// 规则（到期校验/独立门槛/下次检查时间）全部以服务端校验为准，提交按钮做同门槛前置。
+function RetestPanel({
+  learnerUserId,
+  anchorRef,
+}: {
+  learnerUserId: string;
+  anchorRef: CoachRef;
+}) {
+  const { t, i18n } = useTranslation();
+  const gen = useRef(0);
+  const listAbort = useRef<AbortController | null>(null);
+  const scanAbort = useRef<AbortController | null>(null);
+  const arrangeAbort = useRef<AbortController | null>(null);
+  const decideAbort = useRef<AbortController | null>(null);
+
+  const [retests, setRetests] = useState<RetestRow[] | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [scan, setScan] = useState<RetestCandidatesResponse | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [candidateKey, setCandidateKey] = useState("");
+  const [dueAt, setDueAt] = useState("");
+  const [note, setNote] = useState("");
+  const [arranging, setArranging] = useState(false);
+  const [arrangeError, setArrangeError] = useState<string | null>(null);
+  const [arrangeOk, setArrangeOk] = useState(false);
+  const [decision, setDecision] = useState("close");
+  const [assisted, setAssisted] = useState(false);
+  const [assistanceNote, setAssistanceNote] = useState("");
+  const [reasoningConfirmed, setReasoningConfirmed] = useState(false);
+  const [reasoningNote, setReasoningNote] = useState("");
+  const [nextCheckAt, setNextCheckAt] = useState("");
+  const [deciding, setDeciding] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [decisionOk, setDecisionOk] = useState<string | null>(null);
+
+  const anchorKey = `${anchorRef.id}@${anchorRef.version}`;
+
+  const refreshList = useCallback(() => {
+    const current = ++gen.current;
+    listAbort.current?.abort();
+    const controller = new AbortController();
+    listAbort.current = controller;
+    void listRetests(learnerUserId, controller.signal)
+      .then((res) => {
+        if (current !== gen.current) return;
+        setRetests(res.retests);
+        setListError(null);
+      })
+      .catch((reason: unknown) => {
+        if (current !== gen.current || controller.signal.aborted) return;
+        setListError((reason as Error).message);
+      });
+  }, [learnerUserId]);
+
+  useEffect(() => {
+    refreshList();
+    // 切换锚定任务：扫描/安排/判定为局部状态，全部复位（代际计数在 cleanup 中失效旧请求）。
+    setScan(null);
+    setScanError(null);
+    setCandidateKey("");
+    setDueAt("");
+    setNote("");
+    setArrangeError(null);
+    setArrangeOk(false);
+    setDecision("close");
+    setAssisted(false);
+    setAssistanceNote("");
+    setReasoningConfirmed(false);
+    setReasoningNote("");
+    setNextCheckAt("");
+    setDecisionError(null);
+    setDecisionOk(null);
+    return () => {
+      gen.current += 1;
+      listAbort.current?.abort();
+      scanAbort.current?.abort();
+      arrangeAbort.current?.abort();
+      decideAbort.current?.abort();
+    };
+  }, [refreshList, anchorKey]);
+
+  const runScan = () => {
+    const current = gen.current;
+    scanAbort.current?.abort();
+    const controller = new AbortController();
+    scanAbort.current = controller;
+    setScanning(true);
+    setScanError(null);
+    setScan(null);
+    void getRetestCandidates(
+      learnerUserId,
+      anchorRef.id,
+      anchorRef.version,
+      controller.signal,
+    )
+      .then((res) => {
+        if (current !== gen.current || controller.signal.aborted) return;
+        setScan(res);
+        const first = res.candidates[0];
+        if (first) {
+          setCandidateKey(`${first.item_ref.id}@${first.item_ref.version}`);
+        }
+      })
+      .catch((reason: unknown) => {
+        if (current !== gen.current || controller.signal.aborted) return;
+        setScanError((reason as Error).message);
+      })
+      .finally(() => {
+        if (current === gen.current && !controller.signal.aborted) setScanning(false);
+      });
+  };
+
+  const arrange = () => {
+    const current = gen.current;
+    const selected = scan?.candidates.find(
+      (item) => `${item.item_ref.id}@${item.item_ref.version}` === candidateKey,
+    );
+    const dueMoment = dueAt ? new Date(dueAt) : null;
+    if (!selected || !dueMoment || Number.isNaN(dueMoment.getTime())) return;
+    arrangeAbort.current?.abort();
+    const controller = new AbortController();
+    arrangeAbort.current = controller;
+    setArranging(true);
+    setArrangeError(null);
+    setArrangeOk(false);
+    void arrangeRetest(
+      {
+        learner_user_id: learnerUserId,
+        anchor_ref: anchorRef,
+        item_ref: selected.item_ref,
+        due_at: dueMoment.toISOString(),
+        note: note.trim() || undefined,
+      },
+      controller.signal,
+    )
+      .then(() => {
+        if (current !== gen.current || controller.signal.aborted) return;
+        setArrangeOk(true);
+        // 安排成功即清扫描区：锚定已有在途复测，再扫只会得到阻塞提示。
+        setScan(null);
+        setCandidateKey("");
+        setDueAt("");
+        setNote("");
+        refreshList();
+      })
+      .catch((reason: unknown) => {
+        if (current !== gen.current || controller.signal.aborted) return;
+        setArrangeError((reason as Error).message);
+      })
+      .finally(() => {
+        if (current === gen.current && !controller.signal.aborted) setArranging(false);
+      });
+  };
+
+  // 每锚定至多一个在途复测（部分唯一索引 retests_one_active）：判定表单只针对该行。
+  const anchorRetests = (retests ?? [])
+    .filter(
+      (row) =>
+        row.anchor_ref.id === anchorRef.id &&
+        row.anchor_ref.version === anchorRef.version,
+    )
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const pendingRow = anchorRetests.find((row) => !row.decided);
+
+  const decide = () => {
+    const current = gen.current;
+    if (!pendingRow) return;
+    const nextMoment = nextCheckAt ? new Date(nextCheckAt) : null;
+    if (decision !== "close" && (!nextMoment || Number.isNaN(nextMoment.getTime()))) return;
+    decideAbort.current?.abort();
+    const controller = new AbortController();
+    decideAbort.current = controller;
+    setDeciding(true);
+    setDecisionError(null);
+    setDecisionOk(null);
+    void decideRetest(
+      {
+        learner_user_id: learnerUserId,
+        retest_id: pendingRow.retest_id,
+        decision: decision as "close" | "remediate" | "diagnose" | "absent",
+        assisted,
+        assistance_note: assistanceNote.trim() || undefined,
+        reasoning_confirmed: reasoningConfirmed,
+        reasoning_note: reasoningNote.trim() || undefined,
+        next_check_at: nextMoment ? nextMoment.toISOString() : undefined,
+      },
+      controller.signal,
+    )
+      .then((res) => {
+        if (current !== gen.current || controller.signal.aborted) return;
+        setDecisionOk(
+          res.duplicate
+            ? t("Decision already recorded (duplicate submission ignored).")
+            : t("Decision recorded."),
+        );
+        setAssisted(false);
+        setAssistanceNote("");
+        setReasoningConfirmed(false);
+        setReasoningNote("");
+        setNextCheckAt("");
+        refreshList();
+      })
+      .catch((reason: unknown) => {
+        if (current !== gen.current || controller.signal.aborted) return;
+        setDecisionError((reason as Error).message);
+      })
+      .finally(() => {
+        if (current === gen.current && !controller.signal.aborted) setDeciding(false);
+      });
+  };
+
+  return (
+    <div className="space-y-3 rounded-md border border-[var(--border)] p-3 text-xs">
+      <div className="font-medium">{t("Delayed independent retest")}</div>
+      <p className="text-[var(--muted-foreground)]">
+        {t(
+          "Arrange a same-objective, unexposed reserved-check item with an explicit due time; judge the outcome against the scoring criteria.",
+        )}
+      </p>
+
+      <div className="space-y-2">
+        <button
+          type="button"
+          onClick={runScan}
+          disabled={scanning}
+          className="rounded-md border border-[var(--border)] px-3 py-1.5 disabled:opacity-50"
+        >
+          {scanning ? t("Scanning…") : t("Scan retest candidates")}
+        </button>
+        {scanError && (
+          <p className="rounded-md bg-red-500/10 px-2 py-1 text-red-600">
+            {scanError}
+          </p>
+        )}
+        {scan && scan.state === "blocked" && (
+          <ul className="space-y-1">
+            {scan.blockers.map((blocker) => (
+              <li
+                key={blocker.code}
+                className="rounded-md bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-400"
+              >
+                {blocker.message}
+              </li>
+            ))}
+          </ul>
+        )}
+        {scan && scan.state === "ready" && (
+          <div className="space-y-2">
+            {scan.candidates.length === 0 ? (
+              <p className="text-[var(--muted-foreground)]">
+                {t(
+                  "No eligible retest candidates right now: approved reserved-check items for this objective are exhausted.",
+                )}
+              </p>
+            ) : (
+              <div className="space-y-1">
+                {scan.candidates.map((candidate) => (
+                  <label
+                    key={`${candidate.item_ref.id}@${candidate.item_ref.version}`}
+                    className="flex items-start gap-2"
+                  >
+                    <input
+                      type="radio"
+                      name="retest-candidate"
+                      checked={
+                        candidateKey ===
+                        `${candidate.item_ref.id}@${candidate.item_ref.version}`
+                      }
+                      onChange={() =>
+                        setCandidateKey(
+                          `${candidate.item_ref.id}@${candidate.item_ref.version}`,
+                        )
+                      }
+                    />
+                    <span>
+                      <span className="whitespace-pre-wrap break-words">
+                        {candidate.stem}
+                      </span>
+                      <span className="text-[var(--muted-foreground)]">
+                        {" · "}
+                        {t("Item family")}: {candidate.family_id || t("Unknown")}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {scan.pending_count > 0 && (
+              <p className="text-[var(--muted-foreground)]">
+                {t(
+                  "{{count}} candidate(s) match but await human approval; they are not offered for arrangement.",
+                  { count: scan.pending_count },
+                )}
+              </p>
+            )}
+            {scan.candidates.length > 0 && (
+              <div className="space-y-2 rounded-md border border-[var(--border)] p-2">
+                <label className="block">
+                  <span className="mb-1 block text-[var(--muted-foreground)]">
+                    {t("Due at (required, later than now)")}
+                  </span>
+                  <input
+                    type="datetime-local"
+                    value={dueAt}
+                    disabled={arranging}
+                    onChange={(e) => setDueAt(e.target.value)}
+                    className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2"
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[var(--muted-foreground)]">
+                    {t("Coach note (optional)")}
+                  </span>
+                  <textarea
+                    value={note}
+                    rows={2}
+                    maxLength={500}
+                    disabled={arranging}
+                    onChange={(e) => setNote(e.target.value)}
+                    className="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void arrange()}
+                  disabled={arranging || !candidateKey || !dueAt}
+                  className="rounded-md bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] disabled:opacity-50"
+                >
+                  {arranging ? t("Arranging…") : t("Arrange retest")}
+                </button>
+                {arrangeError && (
+                  <p className="rounded-md bg-red-500/10 px-2 py-1 text-red-600">
+                    {arrangeError}
+                  </p>
+                )}
+                {arrangeOk && (
+                  <p className="rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-700 dark:text-emerald-400">
+                    {t(
+                      "Retest arranged. The learner can answer it from their task list after the due time.",
+                    )}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {listError ? (
+        <p className="text-[var(--muted-foreground)]">
+          {t("Retest records are unavailable right now.")}
+        </p>
+      ) : !retests ? (
+        <p className="text-[var(--muted-foreground)]">{t("Loading retests…")}</p>
+      ) : anchorRetests.length === 0 ? (
+        <p className="text-[var(--muted-foreground)]">
+          {t("No retests arranged for this task yet.")}
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {anchorRetests.map((row) => (
+            <div
+              key={row.retest_id}
+              className="space-y-1 rounded-md border border-[var(--border)] p-2"
+            >
+              <div className="font-medium">
+                {t("Retest {{id}}", { id: row.retest_id })}
+                {" · "}
+                {t("Due {{time}}", {
+                  time: formatAt(row.due_at, i18n.language as Language),
+                })}
+                {" · "}
+                {t(RETEST_DECISION_LABEL[row.decision ?? ""] ?? "Decision pending")}
+              </div>
+              <div className="whitespace-pre-wrap break-words">{row.stem}</div>
+              {row.scoring?.basis && (
+                <div className="text-[var(--muted-foreground)]">
+                  {t("Scoring basis: {{text}}", { text: row.scoring.basis })}
+                </div>
+              )}
+              <div className="text-[var(--muted-foreground)]">
+                {t("Attempts: {{count}}", { count: row.delayed_attempt_count })}
+                {" · "}
+                {t("Hints: {{count}}", { count: row.hints.length })}
+              </div>
+              {row.attempts.map((attempt) => (
+                <div key={attempt.attempt_id} className="space-y-0.5">
+                  <div>
+                    <span className="text-[var(--muted-foreground)]">
+                      {t("Learner answer")}:{" "}
+                    </span>
+                    <span>
+                      {attempt.answer ?? t("Answer not preserved (older record)")}
+                    </span>
+                    {" · "}
+                    {t("Result: {{result}}", { result: attempt.result })}
+                    {" · "}
+                    {t("Used at")}:{" "}
+                    {formatAt(attempt.at, i18n.language as Language)}
+                  </div>
+                  {attempt.reasoning && (
+                    <div>
+                      <span className="text-[var(--muted-foreground)]">
+                        {t("Reasoning")}:{" "}
+                      </span>
+                      <span className="whitespace-pre-wrap break-words">
+                        {attempt.reasoning}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ))}
+              {row.decided ? (
+                <div className="space-y-0.5 text-[var(--muted-foreground)]">
+                  {row.assisted !== null && (
+                    <div>
+                      {t("Assisted during the retest")}:{" "}
+                      {row.assisted ? t("Yes") : t("No")}
+                      {row.assistance_note && ` · ${row.assistance_note}`}
+                    </div>
+                  )}
+                  {row.reasoning_confirmed !== null && (
+                    <div>
+                      {t("Reasoning confirmed against the scoring criteria")}:{" "}
+                      {row.reasoning_confirmed ? t("Yes") : t("No")}
+                      {row.reasoning_note && ` · ${row.reasoning_note}`}
+                    </div>
+                  )}
+                  {row.next_check_at && (
+                    <div>
+                      {t("Next check at")}:{" "}
+                      {formatAt(row.next_check_at, i18n.language as Language)}
+                    </div>
+                  )}
+                  {row.decided_at && (
+                    <div>
+                      {t("Decided at")}:{" "}
+                      {formatAt(row.decided_at, i18n.language as Language)}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--muted)]/40 p-2">
+                  <label className="block">
+                    <span className="mb-1 block text-[var(--muted-foreground)]">
+                      {t("Decision")}
+                    </span>
+                    <select
+                      value={decision}
+                      disabled={deciding}
+                      onChange={(e) => setDecision(e.target.value)}
+                      className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2"
+                    >
+                      {Object.entries(RETEST_DECISION_LABEL).map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {t(label)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={assisted}
+                      disabled={deciding || decision === "close"}
+                      onChange={(e) => setAssisted(e.target.checked)}
+                    />
+                    {t("Learner received assistance during the retest")}
+                  </label>
+                  {assisted && (
+                    <label className="block">
+                      <span className="mb-1 block text-[var(--muted-foreground)]">
+                        {t("Assistance note (required when assisted)")}
+                      </span>
+                      <textarea
+                        value={assistanceNote}
+                        rows={2}
+                        maxLength={500}
+                        disabled={deciding}
+                        onChange={(e) => setAssistanceNote(e.target.value)}
+                        className="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2"
+                      />
+                    </label>
+                  )}
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={reasoningConfirmed}
+                      disabled={deciding}
+                      onChange={(e) => setReasoningConfirmed(e.target.checked)}
+                    />
+                    {t("Reasoning confirmed against the scoring criteria")}
+                  </label>
+                  {reasoningConfirmed && (
+                    <label className="block">
+                      <span className="mb-1 block text-[var(--muted-foreground)]">
+                        {t("Reasoning note (optional)")}
+                      </span>
+                      <textarea
+                        value={reasoningNote}
+                        rows={2}
+                        maxLength={500}
+                        disabled={deciding}
+                        onChange={(e) => setReasoningNote(e.target.value)}
+                        className="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2"
+                      />
+                    </label>
+                  )}
+                  {decision !== "close" && (
+                    <label className="block">
+                      <span className="mb-1 block text-[var(--muted-foreground)]">
+                        {t(
+                          "Next check at (required for remediation, diagnostic, or absent)",
+                        )}
+                      </span>
+                      <input
+                        type="datetime-local"
+                        value={nextCheckAt}
+                        disabled={deciding}
+                        onChange={(e) => setNextCheckAt(e.target.value)}
+                        className="h-9 w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2"
+                      />
+                    </label>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void decide()}
+                    disabled={
+                      deciding ||
+                      (assisted && !assistanceNote.trim()) ||
+                      (decision === "close" && (assisted || !reasoningConfirmed)) ||
+                      (decision !== "close" && !nextCheckAt)
+                    }
+                    className="rounded-md bg-[var(--primary)] px-3 py-1.5 font-medium text-[var(--primary-foreground)] disabled:opacity-50"
+                  >
+                    {deciding ? t("Recording…") : t("Record decision")}
+                  </button>
+                </div>
+              )}
+              {decisionError && (
+                <p className="rounded-md bg-red-500/10 px-2 py-1 text-red-600">
+                  {decisionError}
+                </p>
+              )}
+              {decisionOk && (
+                <p className="rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-700 dark:text-emerald-400">
+                  {decisionOk}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function GuardianCoachAnswerForm({
@@ -472,6 +1046,30 @@ export function GuardianCoachAnswerForm({
                   <p className="font-medium">
                     {t("Next step: verify the calculation reasoning and the learner's self-check, then arrange an independent retest.")}
                   </p>
+                  {evidence.retest_state && (
+                    <p className="text-[var(--muted-foreground)]">
+                      {evidence.retest_state.active_retest ? (
+                        <>
+                          {t("Independent mastery: pending; retest {{id}} is scheduled", {
+                            id: evidence.retest_state.active_retest.retest_id,
+                          })}
+                          {" · "}
+                          {t("due {{time}}", {
+                            time: formatAt(
+                              evidence.retest_state.active_retest.due_at,
+                              i18n.language as Language,
+                            ),
+                          })}
+                        </>
+                      ) : evidence.retest_state.closed_retest ? (
+                        t("A closed retest exists (retest {{id}}); see the retest panel below.", {
+                          id: evidence.retest_state.closed_retest.retest_id,
+                        })
+                      ) : (
+                        t("No delayed retest arranged for this objective yet.")
+                      )}
+                    </p>
+                  )}
                   {evidence.tasks.map((task) => (
                     <div
                       key={`${task.assignment_ref.id}@${task.assignment_ref.version}`}
@@ -602,6 +1200,14 @@ export function GuardianCoachAnswerForm({
                 </div>
               ) : null}
             </div>
+          )}
+
+          {/* Z20 延迟独立复测：与证据区同条件挂载，锚定为当前选中任务。 */}
+          {selectedTask && selectedTask.status !== "draft" && (
+            <RetestPanel
+              learnerUserId={learnerUserId}
+              anchorRef={selectedTask.assignment_ref}
+            />
           )}
         </div>
       )}

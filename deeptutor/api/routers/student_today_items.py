@@ -3,6 +3,9 @@
 Z17：在订正流程上点一层提示。提示由服务端固定版本生成（学生不得自报内容/时间），
 先落盘为 intervention_recorded 事件、成功后才返回展示；重登后开题/回看可读回。
 受助任务独立掌握始终待验——受助答对不等于独立掌握。
+Z20：延迟独立复测任务（reserved_check 池）在本入口的约束——未到期不能开题/作答；
+复测禁用提示（独立条件）；作答须写算理（reasoning），落账 phase="delayed"；
+讲解与教师答案永不进学生侧（判分只在服务端）。
 """
 
 from __future__ import annotations
@@ -27,9 +30,14 @@ from deeptutor.student_today.service import (
     NOTE_FIELDS,
     RegistryConfigError,
     RESPONSE_PREFIX,
+    objective_retest_state,
     load_registry,
     project_attempts,
     project_hints,
+    retest_entry,
+    retest_for_task,
+    retest_is_due,
+    retest_student_view,
     resolve_content_snapshot,
 )
 
@@ -81,6 +89,8 @@ class SubmitRequest(OpenRequest):
     content_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     correction_reason: str | None = Field(default=None, max_length=_MAX_NOTE_LENGTH)
     self_check: str | None = Field(default=None, max_length=_MAX_NOTE_LENGTH)
+    # Z20：复测作答的算理说明（如何确定结果）；学习任务不填（提交侧按任务类型强制）。
+    reasoning: str | None = Field(default=None, max_length=_MAX_NOTE_LENGTH)
 
 
 def _student(payload) -> str:
@@ -117,21 +127,34 @@ def _numeric(text: str) -> Decimal:
     return Decimal(value)
 
 
-def _open_numeric_item(task: dict) -> tuple[dict, str, Decimal]:
+def _open_numeric_item(db, student: str, task: dict) -> tuple[dict, str, Decimal, dict | None]:
+    """开题校验（open/hint/submit 共用）：返回题面、manifest SHA、判分值、复测行|None。
+
+    Z20：复测任务未到期拒绝开题（due_at 由教练明确给出，无系统阈值）；复测内容绑定
+    走 retests 行钉死的包（reserved_check 用途批准），不依赖注册表当前内容。
+    """
     if task["status"] not in _ACTIVE:
         raise _err(409, "task_not_active", "任务当前不可作答。")
-    try:
-        registry = load_registry(os.environ.get("STUDENT_TODAY_REGISTRY") or None)
-    except RegistryConfigError:
-        raise _err(503, "registry_config_error", "内容注册异常。") from None
-    entry = registry.get((task["assignment_ref"]["id"], task["task_digest"]))
+    retest = retest_for_task(db, student, task)
+    if retest is not None and retest.get("decided"):
+        raise _err(409, "retest_decided", "复测已判定，不再接受作答。")
+    if retest is not None and not retest_is_due(retest):
+        raise _err(409, "retest_not_due", f"复测未到期：到期时间 {retest['due_at']}。")
+    if retest is None:
+        try:
+            registry = load_registry(os.environ.get("STUDENT_TODAY_REGISTRY") or None)
+        except RegistryConfigError:
+            raise _err(503, "registry_config_error", "内容注册异常。") from None
+        entry, required_use = registry.get((task["assignment_ref"]["id"], task["task_digest"])), "learning"
+    else:
+        entry, required_use = retest_entry(retest), "reserved_check"
     if entry is None or entry.get("engineering_fixture") is not True:
         raise _err(409, "pending_content", "内容尚未备好或暂无工程样板。")
     definition = task["definition"]
     refs = definition["learning_content_refs"]
     if len(refs) != 1:
         raise _err(409, "pending_content", "此入口只提供一道数值题。")
-    state, _, snapshot = resolve_content_snapshot(entry, refs, definition["objective_ref"])
+    state, _, snapshot = resolve_content_snapshot(entry, refs, definition["objective_ref"], required_use)
     if state != "ready" or snapshot is None:
         raise _err(409, "pending_content", "内容校验未通过，请联系教练。")
     ref = refs[0]
@@ -144,7 +167,7 @@ def _open_numeric_item(task: dict) -> tuple[dict, str, Decimal]:
         raise _err(409, "pending_content", "此任务暂不具备数值判分条件。") from None
     if ledger_core.load_json(row["options"]) or ledger_core.load_json(row["figures"]):
         raise _err(409, "pending_content", "此任务暂不具备数值作答条件。")
-    return {**ref, "stem": row["stem"]}, entry["package_manifest_sha256"], expected
+    return {**ref, "stem": row["stem"]}, entry["package_manifest_sha256"], expected, retest
 
 
 def _record(db, tasks: dict, student: str, ref: dict, now: str, kind: str, payload: dict) -> None:
@@ -166,20 +189,38 @@ def _submission_result(attempt_id: str, original: dict, duplicate: bool, count: 
     }
 
 
+def _mastery_fields(db, student: str, task: dict) -> dict:
+    """目标级独立掌握状态（Z20：教练复测 close 判定 = 结项；受助答对≠独立掌握）。"""
+    state = objective_retest_state(db, student, task["definition"]["objective_ref"])
+    if state["closed_retest"] is not None:
+        note = "该目标已按延迟独立复测达标结项。"
+    elif state["active_retest"] is not None:
+        note = f"复测已安排：到期时间 {state['active_retest']['due_at']}，到期后独立作答。"
+    else:
+        note = None
+    return {
+        "independent_mastery_pending": state["independent_mastery_pending"],
+        "independent_mastery_note": note,
+    }
+
+
 @router.post("/student-today/items")
 def open_item(body: OpenRequest, payload=Depends(require_auth)) -> dict:
     student = _student(payload)
     ref = body.assignment_ref.model_dump()
     try:
-        task = _task(ledger_core.read_tasks(_db_path()), student, ref)
-        item, content_sha, _ = _open_numeric_item(task)
+        with ledger_core.connection(_db_path()) as db:
+            tasks, _ = ledger_core.replay(db)
+            task = _task(tasks, student, ref)
+            item, content_sha, _, retest = _open_numeric_item(db, student, task)
+            mastery = _mastery_fields(db, student, task)
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "学习台账暂不可用。") from None
-    return {
+    response = {
         "item": item,
         # 开题即读回该任务的持久提示：重登后可继续订正，不依赖客户端缓存。
         "hints": project_hints(task),
-        "independent_mastery_pending": True,
+        **mastery,
         "binding": {
             "student_id": student, "assignment_ref": ref,
             "item_ref": {"id": item["id"], "version": item["version"]},
@@ -188,6 +229,9 @@ def open_item(body: OpenRequest, payload=Depends(require_auth)) -> dict:
         "answer_format": {"kind": "numeric", "max_length": _MAX_ANSWER_LENGTH},
         "engineering_simulation": True,
     }
+    if retest is not None:
+        response["retest"] = retest_student_view(retest)
+    return response
 
 
 def _hint_content_ref(item_ref: dict, content_sha: str) -> str:
@@ -207,7 +251,10 @@ def request_hint(body: HintRequest, payload=Depends(require_auth)) -> dict:
         with ledger_core.connection(_db_path(), write=True) as db:
             tasks, _ = ledger_core.replay(db)
             task = _task(tasks, student, ref)
-            item, content_sha, _ = _open_numeric_item(task)
+            # Z20：复测任务禁用学生自点提示——独立条件一旦受助，达标判定即被拒。
+            if retest_for_task(db, student, task) is not None:
+                raise _err(409, "retest_hint_disabled", "复测须独立完成，不提供提示。")
+            item, content_sha, _, _ = _open_numeric_item(db, student, task)
             if item_ref != {"id": item["id"], "version": item["version"]} \
                     or body.content_manifest_sha256 != content_sha:
                 raise _err(409, "stale_item", "题目版本已变化，请重新打开任务。")
@@ -283,7 +330,7 @@ def submit_answer(body: SubmitRequest, payload=Depends(require_auth)) -> dict:
         with ledger_core.connection(_db_path(), write=True) as db:
             tasks, _ = ledger_core.replay(db)
             task = _task(tasks, student, ref)
-            item, content_sha, expected = _open_numeric_item(task)
+            item, content_sha, expected, retest = _open_numeric_item(db, student, task)
             if item_ref != {"id": item["id"], "version": item["version"]} or body.content_manifest_sha256 != content_sha:
                 raise _err(409, "stale_item", "题目版本已变化，请重新打开任务。")
             db.execute(
@@ -297,11 +344,17 @@ def submit_answer(body: SubmitRequest, payload=Depends(require_auth)) -> dict:
                 if column not in present:
                     db.execute(f"ALTER TABLE responses ADD COLUMN {column} TEXT")
             notes = {name: _note(getattr(body, name)) for name in _NOTE_FIELDS}
+            if retest is not None:
+                # Z20 复测：独立作答，算理必填；订正原因/自检是受助订正流程的字段，复测不适用。
+                if notes["reasoning"] is None:
+                    raise _err(422, "reasoning_required", "复测作答请写出算理：你是怎样确定结果的？")
+                notes["correction_reason"] = notes["self_check"] = None
             prior = task["attempts"].get(body.attempt_id)
             if prior is not None:
                 original = prior["original"]
                 row = db.execute(
-                    "SELECT answer, manifest_sha, correction_reason, self_check FROM responses WHERE response_ref=?",
+                    f"SELECT answer, manifest_sha, {', '.join(_NOTE_FIELDS)} FROM responses"
+                    " WHERE response_ref=?",
                     (original["response_ref"],),
                 ).fetchone()
                 if (row != (body.answer, content_sha, *(notes[name] for name in _NOTE_FIELDS))
@@ -316,16 +369,17 @@ def submit_answer(body: SubmitRequest, payload=Depends(require_auth)) -> dict:
                 })
             original = {
                 "started_at": now, "ended_at": now, "attempt_id": body.attempt_id, "item_ref": item_ref,
-                "phase": "learning", "result": "correct" if answer == expected else "incorrect",
+                "phase": "delayed" if retest is not None else "learning",
+                "result": "correct" if answer == expected else "incorrect",
                 "response_ref": _RESPONSE_PREFIX + uuid4().hex,
             }
             _record(db, tasks, student, ref, now, "attempt_recorded", original)
             # Same transaction as the attempt event above: a note never lands without its answer, or vice versa.
             db.execute(
-                "INSERT INTO responses(response_ref, answer, manifest_sha, correction_reason, self_check)"
-                " VALUES (?, ?, ?, ?, ?)",
+                f"INSERT INTO responses(response_ref, answer, manifest_sha, {', '.join(_NOTE_FIELDS)})"
+                f" VALUES (?, ?, ?, {', '.join('?' for _ in _NOTE_FIELDS)})",
                 (original["response_ref"], body.answer, content_sha,
-                 notes["correction_reason"], notes["self_check"]),
+                 *(notes[name] for name in _NOTE_FIELDS)),
             )
             return _submission_result(body.attempt_id, original, False, len(task["attempts"]))
     except ledger_core.LedgerError:
@@ -345,12 +399,17 @@ def review(
             task = _task(tasks, student, ref)
             # Z19：作答投影下沉 service（与教练跨会话证据共用）；回看只读，不写任何记录。
             attempts = project_attempts(db, task)
+            mastery = _mastery_fields(db, student, task)
+            retest = retest_for_task(db, student, task)
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "作答记录暂不可用。") from None
-    return {
+    response = {
         "assignment_ref": ref, "status": task["status"], "attempts": attempts,
         "hints": project_hints(task),
-        # 无提示记录不构成独立证据：工程任务独立掌握始终待验（受助答对≠独立掌握）。
-        "independent_mastery_pending": True,
+        # 无提示记录不构成独立证据：受助答对≠独立掌握；目标级状态由复测判定给出（Z20）。
+        **mastery,
         "engineering_simulation": True,
     }
+    if retest is not None:
+        response["retest"] = retest_student_view(retest)
+    return response

@@ -4,6 +4,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { useTranslation } from "react-i18next";
 import { flushSync } from "react-dom";
 import TaskPractice from "./TaskPractice";
+import type { StudentTaskRetest } from "@/lib/guardian-api";
+import { formatDate, type Language } from "@/lib/datetime";
 import { apiFetch } from "@/shared/api/client";
 import { scopedUrl } from "@/lib/workspace-scope";
 import { useActiveWorkspaceId } from "@/hooks/useActiveWorkspaceId";
@@ -19,6 +21,7 @@ export type TodayTask = {
   content_state_code: string;
   release_ready: false;
   can_answer?: boolean;
+  retest?: StudentTaskRetest;
 };
 
 export type TodayBody = {
@@ -75,13 +78,34 @@ const STATUS_LABEL: Record<string, string> = {
   paused: "Paused (cannot start yet)",
 };
 
+// Z20 复测判定结果（教练判定后学生可见；已判定不再接受作答）。
+const RETEST_DECISION_LABEL: Record<string, string> = {
+  close: "Closed: mastered independently",
+  remediate: "Remediation needed",
+  diagnose: "Diagnostic needed",
+  absent: "Absent: no independent answer",
+};
+
+function formatAt(value: string, lang: Language): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : formatDate(date, lang, {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+}
+
 function subscribePrincipal(notify: () => void) {
   window.addEventListener(RECOVERY_PRINCIPAL_CHANGED, notify);
   return () => window.removeEventListener(RECOVERY_PRINCIPAL_CHANGED, notify);
 }
 
 export default function TodayTasks() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const principal = useSyncExternalStore(subscribePrincipal, recoveryPrincipal, () => null);
   const workspace = useActiveWorkspaceId();
   const scopeKey = `${principal ?? ""}|${workspace}`;
@@ -213,6 +237,24 @@ export default function TodayTasks() {
                 <span>{t("Content prepared (engineering verification only).")}</span>
               )}
             </div>
+            {task.retest && (
+              // Z20：复测卡明确“何时能开始/是否已判定”，未到期不作答、已判定不再作答。
+              <p role="note" className="mt-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs dark:border-amber-700 dark:bg-amber-950">
+                {task.retest.decided ? (
+                  <>
+                    {t(RETEST_DECISION_LABEL[task.retest.decision ?? ""] ?? "Decided")}
+                    {" · "}
+                    {t("Answers are closed for this retest.")}
+                  </>
+                ) : task.retest.is_due ? (
+                  t("Independent retest: no hints. Answer on your own, then explain your reasoning.")
+                ) : (
+                  t("Independent retest scheduled: you can start after {{time}}.", {
+                    time: formatAt(task.retest.due_at, i18n.language as Language),
+                  })
+                )}
+              </p>
+            )}
             {(task.can_answer === true || task.attempt_count > 0) && (
               <TaskPractice
                 task={task}

@@ -14,6 +14,7 @@ import {
   getCoachTasks,
   getGuardianMaterials,
   listGuardianRelationships,
+  listRetests,
   recordCoachAnswer,
   type CoachTasksResponse,
 } from "@/lib/guardian-api";
@@ -31,6 +32,10 @@ vi.mock("@/lib/guardian-api", () => ({
   recordCoachAnswer: vi.fn(),
   getCoachAnswers: vi.fn(),
   getCoachEvidence: vi.fn(),
+  getRetestCandidates: vi.fn(),
+  arrangeRetest: vi.fn(),
+  listRetests: vi.fn(),
+  decideRetest: vi.fn(),
 }));
 
 vi.mock("@/features/settings/store/useStagedSettings", () => ({
@@ -68,6 +73,8 @@ beforeEach(() => {
     next_step: "核对算理与自检，再安排独立复测。",
     engineering_simulation: true,
   });
+  // Z20：复测列表默认空负载，未显式 mock 的用例中面板照常渲染
+  vi.mocked(listRetests).mockResolvedValue({ retests: [] });
 });
 
 it("only shows coach answer form when relationship has assign_materials", async () => {

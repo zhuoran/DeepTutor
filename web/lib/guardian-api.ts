@@ -187,7 +187,119 @@ export interface CoachEvidenceResponse {
   tasks: CoachEvidenceTask[];
   independent_mastery_pending: boolean;
   next_step: string;
+  retest_state?: RetestState;
   engineering_simulation: boolean;
+}
+
+// Z20 延迟独立复测：候选扫描/安排/列表/判定（教练侧）与学生任务列表投影（学生侧）。
+export interface RetestAnchorSummary {
+  assignment_ref: CoachRef;
+  objective_ref: CoachRef;
+  status: string;
+  stem?: string | null;
+  school_answer_present: boolean;
+  hint_count: number;
+  corrected_after_help?: boolean;
+}
+
+export interface RetestCandidate {
+  item_ref: CoachRef;
+  family_id: string;
+  stem: string;
+}
+
+export interface RetestCandidatesResponse {
+  state: "ready" | "blocked";
+  learner_user_id: string;
+  student_ref: CoachRef;
+  anchor: RetestAnchorSummary;
+  blockers: Array<{ code: string; message: string }>;
+  candidates: RetestCandidate[];
+  pending_count: number;
+  engineering_simulation: boolean;
+}
+
+export interface RetestScoringDraft {
+  status?: string;
+  basis?: string;
+  criteria?: unknown;
+  point_allocation?: unknown;
+}
+
+export interface RetestAttempt extends CoachAttemptEntry {
+  phase: string;
+  reasoning: string | null;
+}
+
+export interface RetestRow {
+  retest_id: string;
+  student_id: string;
+  anchor_ref: CoachRef;
+  objective_ref: CoachRef;
+  assignment_ref: CoachRef;
+  item_ref: CoachRef;
+  family_id: string;
+  stem: string;
+  scoring: RetestScoringDraft | null;
+  package_manifest_sha256: string;
+  engineering_fixture: boolean;
+  due_at: string;
+  note: string;
+  created_by: string;
+  created_at: string;
+  decision: string | null;
+  assisted: boolean | null;
+  assistance_note: string;
+  reasoning_confirmed: boolean | null;
+  reasoning_note: string;
+  next_check_at: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  decided: boolean;
+  status: string | null;
+  attempts: RetestAttempt[];
+  hints: CoachHintEntry[];
+  delayed_attempt_count: number;
+}
+
+export interface RetestsResponse {
+  state: "ready" | "empty";
+  learner_user_id: string;
+  student_ref: CoachRef;
+  retests: RetestRow[];
+  engineering_simulation: boolean;
+}
+
+export interface RetestArrangeResult {
+  retest: RetestRow;
+  assignment_ref: CoachRef;
+  engineering_simulation: boolean;
+}
+
+export interface RetestDecisionResult {
+  retest: RetestRow;
+  duplicate: boolean;
+  engineering_simulation: boolean;
+}
+
+export interface RetestState {
+  independent_mastery_pending: boolean;
+  active_retest: { retest_id: string; due_at: string } | null;
+  closed_retest: {
+    retest_id: string;
+    decided_at: string;
+    next_check_at: string | null;
+  } | null;
+}
+
+export interface StudentTaskRetest {
+  retest_id: string;
+  due_at: string;
+  anchor_assignment_ref: CoachRef;
+  objective_ref: CoachRef;
+  decision: string | null;
+  decided: boolean;
+  is_due: boolean;
 }
 
 function extractDetail(value: unknown): string | null {
@@ -388,5 +500,74 @@ export function getCoachEvidence(
   return request<CoachEvidenceResponse>(
     `/api/student-today/coach/evidence?${params.toString()}`,
     { signal },
+  );
+}
+
+export function getRetestCandidates(
+  learnerUserId: string,
+  assignmentId: string,
+  assignmentVersion: number,
+  signal?: AbortSignal,
+): Promise<RetestCandidatesResponse> {
+  const params = new URLSearchParams({
+    learner_user_id: learnerUserId,
+    assignment_id: assignmentId,
+    assignment_version: String(assignmentVersion),
+  });
+  return request<RetestCandidatesResponse>(
+    `/api/student-today/coach/retests/candidates?${params.toString()}`,
+    { signal },
+  );
+}
+
+export function arrangeRetest(
+  payload: {
+    learner_user_id: string;
+    anchor_ref: CoachRef;
+    item_ref: CoachRef;
+    due_at: string;
+    note?: string;
+  },
+  signal?: AbortSignal,
+): Promise<RetestArrangeResult> {
+  return request<RetestArrangeResult>("/api/student-today/coach/retests", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+}
+
+export function listRetests(
+  learnerUserId: string,
+  signal?: AbortSignal,
+): Promise<RetestsResponse> {
+  return request<RetestsResponse>(
+    `/api/student-today/coach/retests?learner_user_id=${encodeURIComponent(learnerUserId)}`,
+    { signal },
+  );
+}
+
+export function decideRetest(
+  payload: {
+    learner_user_id: string;
+    retest_id: string;
+    decision: "close" | "remediate" | "diagnose" | "absent";
+    assisted: boolean;
+    assistance_note?: string;
+    reasoning_confirmed: boolean;
+    reasoning_note?: string;
+    next_check_at?: string | null;
+  },
+  signal?: AbortSignal,
+): Promise<RetestDecisionResult> {
+  return request<RetestDecisionResult>(
+    "/api/student-today/coach/retests/decision",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
   );
 }

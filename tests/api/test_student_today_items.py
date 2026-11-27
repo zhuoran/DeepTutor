@@ -521,7 +521,9 @@ def test_database_from_before_notes_is_migrated_in_place(env, app, auth_on, tmp_
     columns_after = [row[1] for row in con.execute("PRAGMA table_info(responses)")]
     events_after = con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     con.close()
-    assert columns_after == ["response_ref", "answer", "manifest_sha", "correction_reason", "self_check"]
+    # Z20：reasoning（复测算理）为新增 additive 列；旧行三列为空仍可读可重试。
+    assert columns_after == [
+        "response_ref", "answer", "manifest_sha", "correction_reason", "self_check", "reasoning"]
     assert events_after > events_before
     attempts = {a["attempt_id"]: a for a in _review(c, h, "asg_fix").json()["attempts"]}
     assert attempts["att_before_upgrade"]["self_check"] is None  # 旧行未被改写

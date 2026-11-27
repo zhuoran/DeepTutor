@@ -22,6 +22,7 @@ from deeptutor.student_today.service import (
     LedgerReadError,
     RegistryConfigError,
     load_registry,
+    load_student_retests,
     no_store_headers,
     project_response,
     read_student_tasks,
@@ -106,9 +107,15 @@ async def student_today_tasks(
     except LedgerReadError as exc:
         raise _err(503, "ledger_error", "学习台账暂不可用，请稍后再试。") from exc
 
+    # Z20：复测行与任务列表同库；读取失败视为台账故障（缺表=无复测，正常）。
+    try:
+        retests = load_student_retests(os.environ.get("STUDENT_TODAY_LEDGER_DB") or None, student_id)
+    except LedgerReadError as exc:
+        raise _err(503, "ledger_error", "学习台账暂不可用，请稍后再试。") from exc
+
     try:
         registry = load_registry(os.environ.get("STUDENT_TODAY_REGISTRY") or None)
     except RegistryConfigError as exc:
         raise _err(503, "registry_config_error", "学生任务内容注册表异常，请联系管理员。") from exc
 
-    return _ok(project_response(visible, registry))
+    return _ok(project_response(visible, registry, retests))
