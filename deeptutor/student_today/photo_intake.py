@@ -478,6 +478,9 @@ async def _call_vision_model(crop_b64: str, crop_mime: str) -> str:
         binding=getattr(config, "binding", "openai"),
         messages=mm.messages,
         temperature=0.1,
+        # 交互式识别：服务故障应尽快返回 failed 交由前端引导重试/手录，
+        # 不沿用全局 8 次指数退避（那是给后台批量任务用的）。
+        max_retries=1,
     ):
         parts.append(chunk)
     return "".join(parts)
