@@ -127,12 +127,16 @@ def _sniff_mime(data: bytes) -> str | None:
 def decode_image_b64(value: str, max_bytes: int, field: str) -> tuple[bytes, str]:
     """解码 base64（容忍 data URL 前缀）并按 magic bytes 验真实图片类型。
 
-    超限/解码失败/非 PNG/JPEG/WebP → 400 photo_invalid；svg 等文本格式
-    天然被拒（inline 展示面无脚本注入）。
+    解码前先按 base64 文本长度有界拒绝（超限文本不进 b64decode，防无界
+    内存放大）；超限/解码失败/非 PNG/JPEG/WebP → 400 photo_invalid；
+    svg 等文本格式天然被拒（inline 展示面无脚本注入）。
     """
     raw = value.strip()
     if raw.startswith("data:"):
         _, _, raw = raw.partition(",")
+    # base64 文本长度上界：4 字符编 3 字节，容忍少量填充与换行余量。
+    if len(raw) > (max_bytes // 3 + 2) * 4 + 16:
+        raise PhotoIntakeError(400, "photo_invalid", f"{field} 大小超出限制（≤{max_bytes // 1024}KB）。")
     try:
         data = base64.b64decode(raw, validate=True)
     except Exception:
@@ -168,11 +172,12 @@ _MIN_CROP_PX = 8
 def _load_image(data: bytes):
     """Pillow 解码 + verify 校验（可解码、有尺寸）；失败按无效图片拒绝。
 
-    Pillow 是上游可选模块依赖（requirements/modules/parsing.txt），
-    缺库时报明确错误码，不把半成品伪装成功。
+    压缩炸弹（像素数超 Pillow 安全上限的恶意小文件）同样按 400 拒绝，
+    不让 Pillow 异常穿透成 500。Pillow 是上游可选模块依赖
+    （requirements/modules/parsing.txt），缺库时报明确错误码，不把半成品伪装成功。
     """
     try:
-        from PIL import Image, UnidentifiedImageError
+        from PIL import Image
     except Exception:
         raise PhotoIntakeError(503, "crop_unavailable", "服务端图像处理库不可用，请联系管理员。") from None
     try:
@@ -180,7 +185,14 @@ def _load_image(data: bytes):
         image.verify()  # 只探格式/完整性，此后需重新 open 才能取像素
         image = Image.open(io.BytesIO(data))
         image.load()
-    except (UnidentifiedImageError, OSError, ValueError):
+    except Image.DecompressionBombError:
+        raise PhotoIntakeError(
+            400, "photo_invalid", "图片像素数过大（疑似压缩炸弹），已拒绝，请换一张正常照片。"
+        ) from None
+    except Exception:
+        # Pillow 各格式插件对损坏文件的异常类型不统一
+        # （UnidentifiedImageError/OSError/SyntaxError/EOFError/struct.error…），
+        # 统一按无效图片拒绝，绝不穿透成 500。
         raise PhotoIntakeError(400, "photo_undecodable", "原图无法解码，请重新拍照或换一张。") from None
     if image.width <= 0 or image.height <= 0:
         raise PhotoIntakeError(400, "photo_undecodable", "原图尺寸异常，请重新拍照。")
@@ -243,7 +255,12 @@ def _content_digest(data: bytes) -> str:
 
 
 def save_photo(db_path: Path, student_id: str, data: bytes, mime: str) -> dict:
-    """原图落盘 + 行落库（短写事务）；行失败回滚并清孤儿文件。"""
+    """原图落盘 + 行落库（短写事务）；行失败回滚并清孤儿文件。
+
+    落盘前先过完整解码校验（magic 对但内容损坏的图在这里拒绝，
+    零文件零行副作用），避免把打不开的裂图留给后续识别才暴雷。
+    """
+    _load_image(data)
     photo_id = "photo_" + uuid4().hex
     created_at = _utc_now()
     path = _write_file(photo_root(db_path), f"{photo_id}.bin", data)
@@ -402,10 +419,12 @@ def recognition_for_answer(db, student_id: str, answer_ref: str) -> dict | None:
 
 def link_recognition(db, student_id: str, recognition_id: str, answer_ref: str,
                      coach_id: str, now: str) -> None:
-    """人工确认后把识别草稿链到原答行——必须与原答落账同一事务。
+    """首次确认：把识别草稿链到新原答行——必须与原答落账同一事务。
 
     行缺失 404、跨学生 403、已链到别的原答 409、重试命中同一原答幂等放行。
     仅处理 draft 行：failed 行不得确认（先重试识别或手录）。
+    一条原答只能回链一条识别行：已有其他行链到该原答时拒绝（409），
+    人工更正后的来源以首次确认为准，事后不可追加或替换。
     """
     ensure_photo_tables(db)
     row = _recognition_row(db, recognition_id)
@@ -420,11 +439,39 @@ def link_recognition(db, student_id: str, recognition_id: str, answer_ref: str,
         raise PhotoIntakeError(409, "recognition_confirmed", "该识别草稿已确认到另一条原答。")
     if row["status"] == "failed":
         raise PhotoIntakeError(409, "recognition_failed", "识别失败，请重试识别或手录后再确认。")
+    clash = db.execute(
+        f"SELECT recognition_id FROM {RECOGNITIONS_TABLE} "
+        "WHERE student_id=? AND linked_answer_ref=? AND recognition_id<>?",
+        (student_id, answer_ref, recognition_id),
+    ).fetchone()
+    if clash is not None:
+        raise PhotoIntakeError(409, "recognition_confirmed", "该原答已关联另一条识别记录。")
     db.execute(
         f"UPDATE {RECOGNITIONS_TABLE} SET status='confirmed', confirmed_at=?, "
         "confirmed_by=?, linked_answer_ref=? WHERE recognition_id=?",
         (now, coach_id, answer_ref, recognition_id),
     )
+
+
+def verify_recognition_linked(db, student_id: str, recognition_id: str,
+                              answer_ref: str) -> None:
+    """已下发原答的重复确认（同内容重试）：只校验既有回链，绝不改写。
+
+    已确认原答的识别来源在首次确认时已定格；事后携带任何其他识别行
+    （未链接草稿/他人行/不存在行）重提都必须拒绝且零副作用——
+    只允许核对「确实链在这一条原答上」的幂等重试。
+    """
+    ensure_photo_tables(db)
+    row = _recognition_row(db, recognition_id)
+    if row is None:
+        raise PhotoIntakeError(404, "recognition_not_found", "识别草稿不存在。")
+    if row["student_id"] != student_id:
+        raise PhotoIntakeError(403, "not_authorized", "该识别草稿不属于此学生。")
+    if row["linked_answer_ref"] != answer_ref:
+        raise PhotoIntakeError(
+            409, "recognition_link_mismatch",
+            "该原答已确认，不能追加或替换照片识别来源。",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -528,11 +575,12 @@ async def recognize_crop(crop_b64: str, crop_mime: str) -> dict:
 
     抛 VisionUnavailable（配置缺视觉能力）或 ValueError（模型输出不可解析）；
     两者都由路由层落 failed 行后明示重试/手录，不向上伪装成功。
+    模型输出可解析但 stem/answer 全空是合法草稿（prompt 明确指示辨认不出
+    给空串并置 flags）：照常落 draft 行并保留 flags 与 raw_response，
+    供教练对照原图补录/补拍——不丢识别原稿。
     """
     raw = await asyncio.wait_for(_call_vision_model(crop_b64, crop_mime), VISION_CALL_TIMEOUT_S)
     draft = _coerce_draft(_extract_json(raw))
-    if not draft["stem_draft"] and not draft["answer_draft"]:
-        raise ValueError("empty_draft")
     return {**draft, "raw_response": raw}
 
 

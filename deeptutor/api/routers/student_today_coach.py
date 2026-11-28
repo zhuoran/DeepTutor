@@ -272,15 +272,16 @@ def record_answer(body: AnswerRecord, payload=Depends(require_auth)) -> dict:
                     raise _err(409, "task_not_draft", "任务已下发，不能再次确认。")
                 answer_ref = original["answer_ref"]
                 sha = original["answer_sha256"]
-                # 重试同内容确认：识别回链幂等放行（同一原答），链到别条则 409。
+                # 重试同内容确认：只核对既有回链（同一原答幂等放行），不追加
+                # 或替换识别来源——已确认原答的来源在首次确认时已定格（B1）。
                 if body.recognition_id:
-                    photo_intake.link_recognition(
-                        db, student, body.recognition_id, answer_ref, coach_id, now_iso()
+                    photo_intake.verify_recognition_linked(
+                        db, student, body.recognition_id, answer_ref
                     )
                 duplicate = True
             else:
                 _ensure_table(db)
-                now = datetime.now(timezone.utc).isoformat()
+                now = now_iso()
                 answer_ref = "coachans_" + uuid4().hex
                 sha = _content_sha(*content)
                 db.execute(
@@ -577,6 +578,9 @@ def upload_photo(body: PhotoUploadRequest, payload=Depends(require_auth)) -> dic
         raise _err(exc.status, exc.code, exc.message) from None
     try:
         photo = photo_intake.save_photo(_db_path(), student_id, data, mime)
+    except PhotoIntakeError as exc:
+        # 落盘前的解码校验拒绝（损坏图/压缩炸弹）：零文件零行副作用。
+        raise _err(exc.status, exc.code, exc.message) from None
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "照片未能保存，请重试。") from None
     except Exception:
@@ -661,10 +665,14 @@ def coach_photo_file(
     if photo is None:
         raise _err(404, "photo_not_found", "照片不存在。")
     _guard_student(coach_id, photo["student_id"])
+    path = photo_intake.photo_root(db_path) / f"{photo_id}.bin"
+    if not path.is_file():
+        raise _err(503, "photo_storage_error", "照片文件暂不可读。") from None
     return FileResponse(
-        photo_intake.photo_root(db_path) / f"{photo_id}.bin",
+        path,
         media_type=photo["mime"],
-        headers=no_store_headers(),
+        # nosniff：私有文件内容按声明的图片类型渲染，杜绝内容嗅探。
+        headers={**no_store_headers(), "X-Content-Type-Options": "nosniff"},
     )
 
 
@@ -683,8 +691,11 @@ def coach_recognition_crop(
     if row is None:
         raise _err(404, "recognition_not_found", "识别记录不存在。")
     _guard_student(coach_id, row["student_id"])
+    path = photo_intake.photo_root(db_path) / f"{recognition_id}_crop.bin"
+    if not path.is_file():
+        raise _err(503, "photo_storage_error", "选区文件暂不可读。") from None
     return FileResponse(
-        photo_intake.photo_root(db_path) / f"{recognition_id}_crop.bin",
+        path,
         media_type=row["crop_mime"],
-        headers=no_store_headers(),
+        headers={**no_store_headers(), "X-Content-Type-Options": "nosniff"},
     )

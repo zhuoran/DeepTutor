@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import {
   arrangeRetest,
+  coachPhotoFileUrl,
   coachRecognitionCropUrl,
   decideRetest,
   getCoachAnswers,
@@ -1044,6 +1045,24 @@ export function GuardianCoachAnswerForm({
                 />
               </label>
 
+              {/* 改进③：提交前明示识别关联，教练可显式取消——不影响草稿回看，只解除本次确认回链。 */}
+              {recognitionId && (
+                <p className="flex flex-wrap items-center gap-2 rounded-md bg-[var(--muted)] px-2 py-1.5 text-xs">
+                  <span>
+                    {t(
+                      "Linked to a photo recognition: it will be confirmed together with this original answer.",
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setRecognitionId(null)}
+                    className="underline"
+                  >
+                    {t("Unlink")}
+                  </button>
+                </p>
+              )}
+
               <button
                 type="submit"
                 disabled={submitting || !stem.trim() || !answer.trim()}
@@ -1126,17 +1145,93 @@ export function GuardianCoachAnswerForm({
                       </div>
                     )}
                     {entry.recognition && (
-                      <div className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--border)] p-1.5">
-                        <span className="rounded-md bg-[var(--muted)] px-1.5 py-0.5">
-                          {t("From photo recognition")}
-                        </span>
-                        <img
-                          src={coachRecognitionCropUrl(
-                            entry.recognition.recognition_id,
+                      <div className="space-y-1.5 rounded-md border border-[var(--border)] p-1.5">
+                        {/* B3：已下发任务的识别原稿对照——草稿三字段＋flags＋原图入口，
+                            让「确认的原答」与「照片识别原稿」可并排核验。 */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-md bg-[var(--muted)] px-1.5 py-0.5">
+                            {t("From photo recognition")}
+                          </span>
+                          <span className="text-[var(--muted-foreground)]">
+                            {t(
+                              "Recognition draft (before manual confirmation)",
+                            )}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <div className="space-y-0.5">
+                            <div className="text-[var(--muted-foreground)]">
+                              {t("Original photo")}
+                            </div>
+                            <img
+                              src={coachPhotoFileUrl(
+                                entry.recognition.photo_id,
+                              )}
+                              alt={t("Uploaded homework photo")}
+                              className="block max-h-40 w-auto rounded-md border border-[var(--border)]"
+                            />
+                          </div>
+                          <div className="space-y-0.5">
+                            <div className="text-[var(--muted-foreground)]">
+                              {t("Server-side crop (what the model saw)")}
+                            </div>
+                            <img
+                              src={coachRecognitionCropUrl(
+                                entry.recognition.recognition_id,
+                              )}
+                              alt={t("Selected question crop")}
+                              className="block max-h-40 w-auto rounded-md border border-[var(--border)]"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <span className="text-[var(--muted-foreground)]">
+                            {t("Stem draft")}:{" "}
+                          </span>
+                          <span className="whitespace-pre-wrap break-words">
+                            {entry.recognition.stem_draft}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[var(--muted-foreground)]">
+                            {t("Answer draft")}:{" "}
+                          </span>
+                          <span className="whitespace-pre-wrap break-words">
+                            {entry.recognition.answer_draft}
+                          </span>
+                        </div>
+                        {entry.recognition.grading_note_draft && (
+                          <div>
+                            <span className="text-[var(--muted-foreground)]">
+                              {t("Grading note draft")}:{" "}
+                            </span>
+                            <span className="whitespace-pre-wrap break-words">
+                              {entry.recognition.grading_note_draft}
+                            </span>
+                          </div>
+                        )}
+                        {entry.recognition.flags &&
+                          (entry.recognition.flags.low_confidence ||
+                            entry.recognition.flags.answer_unclear ||
+                            entry.recognition.flags.missing_student_work ||
+                            entry.recognition.flags.notes) && (
+                            <p className="rounded-md bg-amber-500/10 px-2 py-1 text-amber-700 dark:text-amber-400">
+                              {t("Recognition flags")}:{" "}
+                              {[
+                                entry.recognition.flags.low_confidence &&
+                                  t("Low confidence"),
+                                entry.recognition.flags.answer_unclear &&
+                                  t("Answer unclear"),
+                                entry.recognition.flags.missing_student_work &&
+                                  t("Student work missing"),
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                              {entry.recognition.flags.notes
+                                ? ` ${entry.recognition.flags.notes}`
+                                : ""}
+                            </p>
                           )}
-                          alt={t("Selected question crop")}
-                          className="block h-20 w-auto rounded-md border border-[var(--border)]"
-                        />
                       </div>
                     )}
                   </div>
@@ -1424,6 +1519,16 @@ export function GuardianCoachAnswerForm({
               learnerUserId={learnerUserId}
               anchorRef={selectedTask.assignment_ref}
               onChanged={handleRetestChanged}
+            />
+          )}
+
+          {/* B3：已下发任务的照片工作台——只读回看（canFillDraft=false），不能填入表单；
+              识别原稿对照在上方「已确认原答」区内随 answers 一并展示。 */}
+          {selectedTask && selectedTask.status !== "draft" && (
+            <PhotoIntakePanel
+              learnerUserId={learnerUserId}
+              onDraft={handlePhotoDraft}
+              canFillDraft={false}
             />
           )}
         </div>

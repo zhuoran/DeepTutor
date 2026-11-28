@@ -5,7 +5,10 @@ _call_vision_model 边界注入（真实网关调用在 3783 隔离部署验收�
 
 覆盖：上传→识别→人工纠错→确认→回看闭环、失败行保资料/可重试/手录兜底、
 学生与越权教练隔离、伪图/超限/坏选区服务端拒绝、识别不动台账、
-回链失败无半条原答、重登后回看、重复确认幂等。
+回链失败无半条原答、重登后回看、重复确认幂等；
+review 修正回归：已确认原答不得事后换链（B1）、损坏图/压缩炸弹/超长
+base64 服务端有界拒绝零副作用（B4）、空草稿保留 flags/原稿（改进①）、
+JPEG-EXIF 转正裁剪兼容。
 """
 from __future__ import annotations
 
@@ -421,3 +424,189 @@ def test_duplicate_confirm_with_same_recognition_is_idempotent(
     assert _event_count(env["db"]) == events_once
     rows = _photos(c["client"], c["g1"], uid_a).json()["photos"][0]["recognitions"]
     assert [row["status"] for row in rows] == ["confirmed"]
+
+
+# ---------- review 修正回归 ----------
+
+def _photo_files(env) -> list[str]:
+    root = photo_intake.photo_root(env["db"])
+    return sorted(p.name for p in root.iterdir()) if root.is_dir() else []
+
+
+def test_reconfirm_with_other_recognition_rejected_keeps_first_link(
+    coach_case, env, monkeypatch, mu_isolated_root
+):
+    """B1：已确认原答的识别来源在首次确认时定格——事后用另一条草稿
+    重提同内容必须 409 拒绝且零副作用；幂等重试只认原链。"""
+    c = coach_case
+    uid_a = _uid_of(mu_isolated_root, "learner-a")
+    _vision_ok(monkeypatch)
+    png_b64 = base64.b64encode(_assignment_png()).decode("ascii")
+    photo_id = _upload(c["client"], c["g1"], uid_a, png_b64).json()["photo"]["photo_id"]
+    rid1 = _recognize(c["client"], c["g1"], uid_a, photo_id).json()["recognition"]["recognition_id"]
+    rid2 = _recognize(c["client"], c["g1"], uid_a, photo_id).json()["recognition"]["recognition_id"]
+    assert rid1 != rid2
+
+    first = _record(c["client"], c["g1"], recognition_id=rid1)
+    assert first.status_code == 200, first.text
+    answer_ref = first.json()["answer_ref"]
+    events_once = _event_count(env["db"])
+
+    # 事后双链替换来源：409 拒绝，事件/回链不变
+    swapped = _record(c["client"], c["g1"], recognition_id=rid2)
+    assert swapped.status_code == 409, swapped.text
+    assert swapped.json()["detail"]["code"] == "recognition_link_mismatch"
+    assert _event_count(env["db"]) == events_once
+
+    # 幂等重试只认原链：同 rid 或不带 recognition 均放行 duplicate
+    retry_same = _record(c["client"], c["g1"], recognition_id=rid1)
+    assert retry_same.status_code == 200
+    assert retry_same.json()["duplicate"] is True
+    retry_plain = _record(c["client"], c["g1"])  # 网络重试丢字段场景
+    assert retry_plain.status_code == 200
+    assert retry_plain.json()["duplicate"] is True
+    assert _event_count(env["db"]) == events_once
+
+    # 回看来源仍是首次确认的 rid1；rid2 保持 draft 未链
+    rows = _photos(c["client"], c["g1"], uid_a).json()["photos"][0]["recognitions"]
+    by_id = {row["recognition_id"]: row for row in rows}
+    assert by_id[rid1]["status"] == "confirmed"
+    assert by_id[rid1]["linked_answer_ref"] == answer_ref
+    assert by_id[rid2]["status"] == "draft"
+    assert by_id[rid2]["linked_answer_ref"] is None
+    review = c["client"].get(
+        "/api/student-today/coach/answers",
+        params={"assignment_id": "asg_coach", "assignment_version": 1},
+        headers=c["g1"],
+    )
+    assert review.json()["answers"][0]["recognition"]["recognition_id"] == rid1
+
+
+def test_corrupt_png_rejected_before_persist(coach_case, env, monkeypatch, mu_isolated_root):
+    """B4：PNG magic 头 + 垃圾体的损坏图在落盘前被拒——零文件、零行。"""
+    c = coach_case
+    uid_a = _uid_of(mu_isolated_root, "learner-a")
+    corrupt = b"\x89PNG\r\n\x1a\n" + b"not really a png" * 32
+    r = _upload(c["client"], c["g1"], uid_a, base64.b64encode(corrupt).decode("ascii"))
+    assert r.status_code == 400, r.text
+    assert r.json()["detail"]["code"] == "photo_undecodable"
+    assert _photo_files(env) == []
+    assert _photos(c["client"], c["g1"], uid_a).json()["photos"] == []
+
+
+def test_decompression_bomb_rejected_as_invalid(
+    coach_case, env, monkeypatch, mu_isolated_root
+):
+    """B4：像素数超 Pillow 安全上限（压缩炸弹）按 400 photo_invalid 拒绝，
+    不让 DecompressionBombError 穿透成 500。"""
+    from PIL import Image
+
+    c = coach_case
+    uid_a = _uid_of(mu_isolated_root, "learner-a")
+    png_b64 = base64.b64encode(_assignment_png()).decode("ascii")  # 先构图，再压阈值
+    # 缩小 Pillow 像素上限让小图即触发（真实阈值同一代码路径）
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 200)
+    r = _upload(c["client"], c["g1"], uid_a, png_b64)
+    assert r.status_code == 400, r.text
+    assert r.json()["detail"]["code"] == "photo_invalid"
+    assert _photo_files(env) == []
+
+
+def test_oversized_base64_text_rejected_before_decode(
+    coach_case, env, monkeypatch, mu_isolated_root
+):
+    """B4：超限 base64 文本在 b64decode 前有界拒绝，不做无界内存放大。"""
+    c = coach_case
+    uid_a = _uid_of(mu_isolated_root, "learner-a")
+    # 超过 base64 文本上界（(8MB//3+2)*4+16≈11.2MB）：解码前即拒绝，无内存放大
+    huge = "A" * (12 * 1024 * 1024)
+    r = _upload(c["client"], c["g1"], uid_a, huge)
+    assert r.status_code == 400, r.text
+    assert r.json()["detail"]["code"] == "photo_invalid"
+    assert _photo_files(env) == []
+
+
+def test_empty_draft_recognition_keeps_flags_and_raw(
+    coach_case, env, monkeypatch, mu_isolated_root
+):
+    """改进①：模型空转写是合法 draft 行——flags 与 raw_response 照常留档，
+    供教练对照原图决定补录/补拍，而不是整行丢成 failed。"""
+    c = coach_case
+    uid_a = _uid_of(mu_isolated_root, "learner-a")
+    empty = json.dumps({
+        "stem": "", "answer": "", "grading_note": "",
+        "flags": {"low_confidence": True, "answer_unclear": True,
+                  "missing_student_work": False, "notes": "字迹模糊，无法辨认"},
+    }, ensure_ascii=False)
+    _vision_ok(monkeypatch, response=empty)
+
+    photo_id = _upload(
+        c["client"], c["g1"], uid_a,
+        base64.b64encode(_assignment_png()).decode("ascii"),
+    ).json()["photo"]["photo_id"]
+    r = _recognize(c["client"], c["g1"], uid_a, photo_id)
+    assert r.status_code == 200, r.text
+    recog = r.json()["recognition"]
+    assert recog["status"] == "draft"
+    assert recog["flags"]["low_confidence"] is True
+    assert recog["flags"]["notes"] == "字迹模糊，无法辨认"
+
+    # 原稿留档库内：raw_response 完整保存，不外发
+    with ledger_core.connection(env["db"]) as db:
+        row = db.execute(
+            "SELECT raw_response, flags FROM coach_photo_recognitions "
+            "WHERE recognition_id=?",
+            (recog["recognition_id"],),
+        ).fetchone()
+    assert row is not None and row[0] == empty
+    assert "low_confidence" in row[1]
+
+
+def _exif_jpeg() -> bytes:
+    """带 EXIF orientation=6 的 JPEG：浏览器渲染时旋转 90°，服务端裁剪须先转正。"""
+    from PIL import Image
+
+    image = Image.new("RGB", (120, 60), "white")
+    exif = Image.Exif()
+    exif[274] = 6  # Orientation: rotate 90° CW for display
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG", exif=exif)
+    return buf.getvalue()
+
+
+def test_jpeg_with_exif_orientation_upload_and_crop(
+    coach_case, env, monkeypatch, mu_isolated_root
+):
+    """JPEG（image/jpeg）接受 + EXIF 转正后裁剪：选区与界面预览方向一致。"""
+    c = coach_case
+    uid_a = _uid_of(mu_isolated_root, "learner-a")
+    _vision_ok(monkeypatch)
+    jpeg = _exif_jpeg()
+
+    r = _upload(c["client"], c["g1"], uid_a, base64.b64encode(jpeg).decode("ascii"))
+    assert r.status_code == 200, r.text
+    assert r.json()["photo"]["mime"] == "image/jpeg"
+
+    photo_id = r.json()["photo"]["photo_id"]
+    r = _recognize(c["client"], c["g1"], uid_a, photo_id)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "draft"
+
+    # 转正后 120×60 → 60×120：半幅竖向选区在转正坐标系里裁剪
+    r = c["client"].get(
+        f"/api/student-today/coach/photo-intake/recognitions/"
+        f"{r.json()['recognition']['recognition_id']}/crop",
+        headers=c["g1"],
+    )
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("image/png")
+    assert r.headers.get("x-content-type-options") == "nosniff"
+
+    # 原图私读带 nosniff（私有图片按声明类型渲染）
+    r = c["client"].get(
+        f"/api/student-today/coach/photo-intake/photos/{photo_id}/file",
+        headers=c["g1"],
+    )
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("image/jpeg")
+    assert r.headers.get("x-content-type-options") == "nosniff"

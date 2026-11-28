@@ -67,9 +67,12 @@ function statusLabelKey(status: CoachRecognitionRow["status"]): string {
 export function PhotoIntakePanel({
   learnerUserId,
   onDraft,
+  canFillDraft = true,
 }: {
   learnerUserId: string;
   onDraft: (draft: PhotoIntakeDraft) => void;
+  // 已下发/无草稿任务时工作台只读回看：不提供「填入表单」，确认条件不放宽。
+  canFillDraft?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const gen = useRef(0);
@@ -257,6 +260,10 @@ export function PhotoIntakePanel({
   };
 
   const viewStoredRecognition = (row: CoachRecognitionRow) => {
+    // B2：点历史识别记录时必须切到它所属的照片——否则主预览仍显示旧照片，
+    // 叠上这条记录的选区就是错配，再点识别还会拿旧照片配新 rect 送后端。
+    setActivePhotoId(row.photo_id);
+    setRecognizeError(null);
     setDragRect({
       x0: row.rect[0],
       y0: row.rect[1],
@@ -268,9 +275,13 @@ export function PhotoIntakePanel({
       error_code: null,
       message:
         row.status === "failed"
-          ? t(
-              "You can retry, retake the photo, or enter the original answer manually below — uploaded photos are kept.",
-            )
+          ? canFillDraft
+            ? t(
+                "You can retry, retake the photo, or enter the original answer manually below — uploaded photos are kept.",
+              )
+            : t(
+                "You can retry or retake the photo — uploaded photos are kept.",
+              )
           : "",
       recognition: row,
       learner_user_id: learnerUserId,
@@ -290,7 +301,7 @@ export function PhotoIntakePanel({
   const draftConfirmed = result?.status === "confirmed" && draft != null;
 
   const fillDraft = () => {
-    if (!draftUsable || !draft) return;
+    if (!draftUsable || !draft || !canFillDraft) return;
     const stem = draft.stem_draft ?? "";
     const answer = draft.answer_draft ?? "";
     const note = draft.grading_note_draft ?? "";
@@ -436,9 +447,13 @@ export function PhotoIntakePanel({
                 })}
               </p>
               <p>
-                {t(
-                  "You can retry, retake the photo, or enter the original answer manually below — uploaded photos are kept.",
-                )}
+                {canFillDraft
+                  ? t(
+                      "You can retry, retake the photo, or enter the original answer manually below — uploaded photos are kept.",
+                    )
+                  : t(
+                      "You can retry or retake the photo — uploaded photos are kept.",
+                    )}
               </p>
             </div>
           )}
@@ -513,7 +528,7 @@ export function PhotoIntakePanel({
                 </p>
               )}
               <div className="flex flex-wrap items-center gap-2">
-                {!draftConfirmed && (
+                {!draftConfirmed && canFillDraft && (
                   <button
                     type="button"
                     onClick={fillDraft}
@@ -522,6 +537,13 @@ export function PhotoIntakePanel({
                   >
                     {t("Fill draft into the form below")}
                   </button>
+                )}
+                {!draftConfirmed && !canFillDraft && (
+                  <span className="text-[var(--muted-foreground)]">
+                    {t(
+                      "This task is not a draft: photos and recognitions are read-only here.",
+                    )}
+                  </span>
                 )}
                 {draftConfirmed && (
                   <span className="text-[var(--muted-foreground)]">
