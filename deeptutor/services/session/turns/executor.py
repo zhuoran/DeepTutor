@@ -586,7 +586,7 @@ class TurnExecutor:
             history_result = await builder.build(
                 session_id=session_id,
                 llm_config=llm_config,
-                language=payload.get("language", "en"),
+                language=payload.get("language", "zh"),
                 on_event=_emit_context_event,
                 leaf_message_id=branch_parent_id,
             )
@@ -1011,7 +1011,7 @@ class TurnExecutor:
                 knowledge_bases=payload.get("knowledge_bases", []),
                 attachments=attachments,
                 config_overrides=request_config,
-                language=payload.get("language", "en"),
+                language=payload.get("language", "zh"),
                 memory_context=memory_context,
                 learning_journal_context=learning_journal_context,
                 persona_context=persona_context,

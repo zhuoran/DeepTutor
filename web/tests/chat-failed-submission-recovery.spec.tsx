@@ -877,11 +877,13 @@ it("retries a failed draft with its original settings after live settings change
     fireEvent.click(screen.getByText("Change live settings"));
     fixture.connected = true;
     await act(async () => { fireEvent.click(screen.getByText("Resend")); });
+    // The draft's snapshot carries the default reply language ("zh" since
+    // D050); the retry must replay it, not the live settings picked later.
     expect(fixture.sent.at(-1)).toMatchObject({
       type: "start_turn", content: "Hello offline", capability: null,
       workspace_mode: "", workspace_id: null,
       mastery_path_id: null, mastery_session_mode: null, persona: "",
-      llm_selection: null, language: "en", reading_workspace_id: null,
+      llm_selection: null, language: "zh", reading_workspace_id: null,
       reading_material_id: null, timed_media_id: null,
     });
     expect(fixture.sent.at(-1)).not.toHaveProperty("reply_language_override");

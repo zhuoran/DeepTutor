@@ -50,7 +50,7 @@ _edit_agent: "EditAgent | None" = None
 
 def _current_language() -> str:
     # Prefer UI settings, fall back to main.yaml system.language
-    return get_response_language(default=config.get("system", {}).get("language", "en"))
+    return get_response_language(default=config.get("system", {}).get("language", "zh"))
 
 
 def get_edit_agent() -> EditAgent:

@@ -158,7 +158,9 @@ it('omits unknown display values after a failed load', async () => {
   failLoad = true
   await mount()
   await act(async () => {
-    await settings.updateLanguage('zh')
+    // Any real UI edit works here; the default is already zh (D050), so pick
+    // English to make the staged change actually differ from the live copy.
+    await settings.updateLanguage('en')
     await settings.applyCatalog()
   })
   const payload = JSON.parse(uiWrites()[0][1].body)

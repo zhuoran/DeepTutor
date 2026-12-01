@@ -534,7 +534,7 @@ async def update_doc(layer: str, key: str, payload: UpdateRequest | None = None)
         layer=lyr,
         key=key,
         mode="update",
-        language=(payload.language if payload else "en") or "en",
+        language=(payload.language if payload else "zh") or "zh",
         budget=payload.budget if payload else None,
         llm_selection=payload.llm_selection if payload else None,
     )
@@ -549,7 +549,7 @@ async def audit_doc(layer: str, key: str, payload: AuditRequest | None = None):
         layer=lyr,
         key=key,
         mode="audit",
-        language=(payload.language if payload else "en") or "en",
+        language=(payload.language if payload else "zh") or "zh",
         budget=payload.budget if payload else None,
         llm_selection=payload.llm_selection if payload else None,
     )

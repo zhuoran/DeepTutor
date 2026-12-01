@@ -106,7 +106,9 @@ it("does not apply the placeholder system theme when a later UI change is saved"
   await ready();
 
   await act(async () => {
-    await settings.updateLanguage("zh");
+    // The default UI language is already zh (D050); pick French so the
+    // staged edit actually differs from the failed-load live copy.
+    await settings.updateLanguage("fr");
     await settings.updateTheme("dark");
   });
   await act(async () => {
@@ -119,7 +121,7 @@ it("does not apply the placeholder system theme when a later UI change is saved"
   const puts = uiPuts();
   expect(puts).toHaveLength(1);
   const body = JSON.parse(String((puts[0][1] as RequestInit).body));
-  expect(body.language).toBe("zh");
+  expect(body.language).toBe("fr");
   expect(body).not.toHaveProperty("theme");
 });
 
@@ -128,7 +130,8 @@ it("does not persist system when nothing is stored and settings fail to load", a
   await ready();
 
   await act(async () => {
-    await settings.updateLanguage("zh");
+    // zh is the default already (D050); stage a differing language instead.
+    await settings.updateLanguage("fr");
   });
   await act(async () => {
     await settings.applyCatalog();
@@ -165,7 +168,9 @@ it("includes the confirmed theme in a failed-load draft after retry", async () =
   await ready();
 
   await act(async () => {
-    await settings.updateLanguage("zh");
+    // zh is the failed-load default already (D050); stage French so the
+    // parked draft differs from the reload's server values and survives it.
+    await settings.updateLanguage("fr");
     await settings.updateTheme("dark");
   });
 
@@ -187,6 +192,6 @@ it("includes the confirmed theme in a failed-load draft after retry", async () =
   expect(document.documentElement.classList.contains("dark")).toBe(false);
   expect(document.documentElement.classList.contains("theme-glass")).toBe(false);
   const body = JSON.parse(String((uiPuts()[0][1] as RequestInit).body));
-  expect(body.language).toBe("zh");
+  expect(body.language).toBe("fr");
   expect(body.theme).toBe("snow");
 });

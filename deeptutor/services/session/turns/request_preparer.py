@@ -203,7 +203,9 @@ class TurnRequestPreparer:
                 get_response_language,
             )
 
-            payload = {**payload, "language": get_response_language(default="en")}
+            # A turn without an explicit language uses the account default;
+            # the product default itself is Simplified Chinese (D050).
+            payload = {**payload, "language": get_response_language(default="zh")}
         raw_config = dict(payload.get("config", {}) or {})
         linked_task_ids = raw_config.pop("linked_task_ids", None)
         resource_reuse = raw_config.pop("_resource_reuse", None)
@@ -646,7 +648,7 @@ class TurnRequestPreparer:
             "capability": requested_capability,
             "tools": list(payload.get("tools") or []),
             "knowledge_bases": list(payload.get("knowledge_bases") or []),
-            "language": str(payload.get("language") or "en"),
+            "language": str(payload.get("language") or "zh"),
             # Who this conversation is handed to; "" when DeepTutor answers.
             # The client restates it every turn, so the last one is current.
             "answer_by": str(payload.get("answer_by") or ""),
@@ -1089,7 +1091,7 @@ class TurnRequestPreparer:
             if overrides.get("mcp") is not None
             else preferences.get("mcp") or []
         )
-        language = str(overrides.get("language") or preferences.get("language") or "en")
+        language = str(overrides.get("language") or preferences.get("language") or "zh")
 
         config: dict[str, Any] = dict(overrides.get("config") or {})
         consultation_fields = {}

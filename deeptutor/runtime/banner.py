@@ -831,7 +831,7 @@ def _pick_language(language: str | None) -> str:
     return "en"
 
 
-def resolve_language(default: str = "en") -> str:
+def resolve_language(default: str = "zh") -> str:
     """Read the saved UI language, falling back to ``default``.
 
     Safe to call before the runtime is fully initialized; any failure

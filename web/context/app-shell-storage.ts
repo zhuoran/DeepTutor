@@ -156,20 +156,20 @@ export function resolveResponseLanguage(
 }
 
 export function readStoredLanguage(): AppLanguage {
-  if (typeof window === "undefined") return "en";
+  if (typeof window === "undefined") return "zh";
   try {
     return normalizeLanguage(
       browserStorage.readRaw("local", LANGUAGE_STORAGE_KEY),
     );
   } catch {
-    return "en";
+    return "zh";
   }
 }
 
 /** Whether this browser has ever recorded a choice.
  *
  * ``readStoredLanguage`` cannot answer this: it normalizes a missing value to
- * "en", which is indistinguishable from an explicit English selection. The
+ * "zh", which is indistinguishable from an explicit Chinese selection. The
  * bootstrap needs the difference — it may only consult the server-side
  * preference when the browser has no choice of its own to honour.
  */
@@ -216,14 +216,14 @@ export function hasStoredResponseLanguage(): boolean {
 }
 
 export function readStoredResponseLanguage(): ResponseLanguage {
-  if (typeof window === "undefined") return "en";
+  if (typeof window === "undefined") return "zh";
   try {
     return resolveResponseLanguage(
       browserStorage.readRaw("local", RESPONSE_LANGUAGE_STORAGE_KEY),
       browserStorage.readRaw("local", LANGUAGE_STORAGE_KEY),
     );
   } catch {
-    return "en";
+    return "zh";
   }
 }
 

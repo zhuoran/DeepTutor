@@ -171,7 +171,7 @@ class TurnApplicationService:
         await store.update_session_preferences(
             session["id"],
             {
-                "language": str(payload.get("language") or "en"),
+                "language": str(payload.get("language") or "zh"),
                 "notebook_references": list(payload.get("notebook_references") or []),
                 "history_references": list(payload.get("history_references") or []),
                 "book_references": list(payload.get("book_references") or []),

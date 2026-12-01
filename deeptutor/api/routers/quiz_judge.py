@@ -428,7 +428,7 @@ async def websocket_quiz_judge(websocket: WebSocket):
     requested_language = (data.get("language") or "").strip().lower()
     if requested_language not in SUPPORTED_JUDGE_LANGUAGES:
         requested_language = get_response_language(
-            default=_config.get("system", {}).get("language", "en")
+            default=_config.get("system", {}).get("language", "zh")
         )
         if requested_language not in SUPPORTED_JUDGE_LANGUAGES:
             requested_language = "en"

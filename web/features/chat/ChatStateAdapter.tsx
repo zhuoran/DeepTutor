@@ -642,7 +642,7 @@ function restoredFailedMessage(
     content: record.content,
     enabledTools: Array.isArray(base.enabledTools) ? base.enabledTools : [],
     knowledgeBases: Array.isArray(base.knowledgeBases) ? base.knowledgeBases : [],
-    language: typeof base.language === "string" ? base.language : "en",
+    language: typeof base.language === "string" ? base.language : "zh",
   } as MessageRequestSnapshot;
   return {
     id: nextOptimisticId(),
@@ -2001,7 +2001,7 @@ function hydrateRequestSnapshot(
     ),
     enabledTools: asStringArray(stored.enabledTools),
     knowledgeBases: asStringArray(stored.knowledgeBases),
-    language: typeof stored.language === "string" ? stored.language : "en",
+    language: typeof stored.language === "string" ? stored.language : "zh",
     ...(attachments.length ? { attachments } : {}),
   };
 

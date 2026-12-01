@@ -2,6 +2,7 @@ import i18n, { type Resource } from "i18next";
 import { initReactI18next } from "react-i18next";
 
 import enApp from "@/locales/en/app.json";
+import zhApp from "@/locales/zh/app.json";
 import { normalizeLanguage, type AppLanguage } from "./languages";
 
 export { APP_LANGUAGES, isAppLanguage, normalizeLanguage } from "./languages";
@@ -12,8 +13,13 @@ let _initialized = false;
 export function initI18n(language?: unknown) {
   if (_initialized) return i18n;
 
+  // The product default is Simplified Chinese (D050), so its bundle ships
+  // statically alongside English: the very first paint — including statically
+  // prerendered pages — already renders in Chinese instead of flashing English
+  // before a lazy bundle resolves. Other locales stay lazy via ensureLanguage.
   const resources: Resource = {
     en: { app: enApp },
+    zh: { app: zhApp },
   };
 
   i18n.use(initReactI18next).init({

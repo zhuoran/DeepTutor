@@ -26,7 +26,9 @@ export function isAppLanguage(value: unknown): value is AppLanguage {
 }
 
 export function normalizeLanguage(value: unknown): AppLanguage {
-  if (typeof value !== "string") return "en";
+  // Absent or unrecognized locales land on the product default: Simplified
+  // Chinese (D050). Explicitly stored values keep their own choice.
+  if (typeof value !== "string") return "zh";
   const code = value.trim().toLowerCase().replaceAll("_", "-");
   const base = code.split("-", 1)[0];
   if (base === "zh" || base === "cn" || code === "chinese") return "zh";
@@ -41,7 +43,8 @@ export function normalizeLanguage(value: unknown): AppLanguage {
   if (base === "ko" || code === "korean" || code === "한국어") return "ko";
   if (base === "it" || code === "italian" || code === "italiano") return "it";
   if (base === "hu" || code === "hungarian" || code === "magyar") return "hu";
-  return "en";
+  if (base === "en") return "en";
+  return "zh";
 }
 
 /** Model output can use more languages than the app UI locale supports. */

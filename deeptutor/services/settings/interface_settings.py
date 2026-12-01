@@ -24,8 +24,11 @@ UiLanguage = Literal["en", "zh", "fr", "de", "uk", "pl", "pt", "vi", "ja", "tr",
 DEFAULT_UI_SETTINGS: dict[str, Any] = {
     # "system" follows the OS. "snow" is the pure-white Default palette.
     "theme": "system",
-    "language": "en",
-    "response_language": "en",
+    # Simplified Chinese is the product default: a fresh account or a missing
+    # preference renders the UI and answers in Chinese. "en" stays a valid
+    # explicit choice when the interface.json records it (D050).
+    "language": "zh",
+    "response_language": "zh",
     "content_font_scale": 100,
     "content_line_spacing": "normal",
     # When true, TTS verbalizes LaTeX (fractions, powers, Greek). Dollar
@@ -354,20 +357,20 @@ def set_ui_setting(key: str, value: Any) -> dict[str, Any]:
     return update_ui_settings({key: value})
 
 
-def get_ui_language(default: str = "en") -> str:
+def get_ui_language(default: str = "zh") -> str:
     """
     Get current UI language.
 
     Priority:
     1) interface.json
     2) provided default
-    3) 'en'
+    3) 'zh'
     """
     settings = get_ui_settings()
     return _normalize_language(settings.get("language"), default)
 
 
-def get_response_language(default: str = "en") -> str:
+def get_response_language(default: str = "zh") -> str:
     """Get the preferred reader-facing model output language."""
     settings = get_ui_settings()
     return _normalize_response_language(settings.get("response_language"), default)
