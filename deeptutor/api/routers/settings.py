@@ -198,8 +198,11 @@ class DisplaySettings(BaseModel):
 
 class UISettings(DisplaySettings):
     theme: Literal["system", "light", "dark", "glass", "snow"] = "system"
-    language: UiLanguage = "en"
-    response_language: ResponseLanguage = "en"
+    # Mirrors services/settings DEFAULT_UI_SETTINGS — the product default is
+    # Simplified Chinese (D050); both keys are always provided by the merge in
+    # interface_settings, so these are a last-resort backstop only.
+    language: UiLanguage = "zh"
+    response_language: ResponseLanguage = "zh"
     sidebar_description: Optional[str] = None
     sidebar_nav_order: Optional[SidebarNavOrder] = None
     code_block_theme: Optional[str] = None

@@ -59,7 +59,10 @@ function LoginPageContent() {
         result.mustChangePassword ? "/profile?change=1" : resolvedNext(),
       );
     } else {
-      setError(result.error ?? t("Login failed"));
+      // The server detail is English ("Incorrect username or password"); route
+      // it through i18n so a Chinese interface shows Chinese. Unknown details
+      // fall through t() unchanged.
+      setError(t(result.error ?? "Login failed"));
       setLoading(false);
     }
   }

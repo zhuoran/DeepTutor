@@ -43,6 +43,7 @@ import {
   readStoredCodeBlockTheme,
   readStoredCodeBlockWrapLongLines,
   readStoredLanguage,
+  readStoredResponseLanguage,
   writeStoredResponseLanguage,
   readStoredSidebarCollapsed,
   writeStoredActiveSessionId,
@@ -91,8 +92,9 @@ export function AppShellProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(() => {
     return getStoredTheme() ?? getSystemTheme();
   });
-  // Always start with "zh" (the product default) to match SSR; hydrate from
-  // localStorage after mount
+  // Always start with "zh" (the product default) to match SSR. The account's
+  // server-side settings — not localStorage — decide the live language; the
+  // bootstrap effect below syncs both once auth resolves.
   const [language, setLanguageState] = useState<AppLanguage>("zh");
   const [languageReady, setLanguageReady] = useState(false);
   const [activeSessionId, setActiveSessionIdState] = useState<string | null>(
@@ -188,80 +190,103 @@ export function AppShellProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    // The saved languages live in the backend's ui settings, but only the
-    // settings route ever read them, so every other page started in English
-    // until the user changed it again in this browser. Adopt them once, and
-    // only when this browser has made no choice of its own — a local selection
-    // is the more specific signal and must win.
-    //
-    // One fetch carries both fields: the interface locale and the
-    // reader-facing output language are stored together and are gated by the
-    // same "has this browser chosen yet?" question, so splitting them into two
-    // bootstraps would only give them a chance to disagree.
-    const controller = new AbortController();
-    let cancelled = false;
-    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-    void (async () => {
-      // Both keys are checked, not just the interface one. They were split
-      // after the interface language shipped, so a browser from before the
-      // split has `deeptutor-language` and no `deeptutor-response-language` —
-      // and returning here on the first alone locked it out of ever adopting
-      // the account's model output language.
-      const hadLanguageAtStart = hasStoredLanguage();
-      if (hadLanguageAtStart && !cancelled) {
+    // The account's server-side ui settings are the single source of truth for
+    // both languages: every explicit choice the settings page records lands
+    // there first, and this sync keeps the browser glued to it. localStorage is
+    // only a cache for offline and cross-tab reads — older releases auto-wrote
+    // an "en" there before the default flipped to Chinese (D050), and that
+    // stale value must never lock a migrated account out of the Chinese
+    // interface and model replies.
+    let generation = 0;
+    let alive = true;
+
+    const snapshot = () => ({
+      language: hasStoredLanguage() ? readStoredLanguage() : null,
+      response: hasStoredResponseLanguage()
+        ? readStoredResponseLanguage()
+        : null,
+    });
+
+    const sync = async () => {
+      // Anonymous visitors have no server-side profile worth syncing; the
+      // product default they are already seeing is the whole answer.
+      const owner = recoveryPrincipal();
+      if (!owner) return;
+      const request = ++generation;
+      // A response belongs to the moment it was requested. If the account or
+      // this browser's choice changes while we wait — a new session, another
+      // tab, the settings page — that newer signal wins, never this payload.
+      const start = snapshot();
+      const stillCurrent = () =>
+        alive &&
+        request === generation &&
+        recoveryPrincipal() === owner &&
+        snapshot().language === start.language &&
+        snapshot().response === start.response;
+      const applyLocalCache = () => {
+        // Offline or slow server: the cached choice is the best available
+        // guess, and a late server response may still correct it.
         setLanguageState(readStoredLanguage());
-      }
-      if (hadLanguageAtStart && hasStoredResponseLanguage()) {
-        if (!cancelled) {
-          setLanguageReady(true);
-        }
-        return;
-      }
-      fallbackTimer = setTimeout(() => {
-        controller.abort();
-        if (!cancelled) setLanguageReady(true);
+        setLanguageReady(true);
+      };
+      const fallbackTimer = setTimeout(() => {
+        if (stillCurrent()) applyLocalCache();
       }, 1_500);
       try {
         const response = await apiFetch(apiUrl("/api/settings/ui"), {
-          signal: controller.signal,
           skipAuthRedirect: true,
         });
-        if (!response.ok) return;
+        if (!response.ok) {
+          if (stillCurrent()) applyLocalCache();
+          return;
+        }
         const payload = (await response.json()) as {
           language?: unknown;
           response_language?: unknown;
         };
-        if (!isAppLanguage(payload.language)) return;
-        // Only what this browser is actually missing: a stored interface
-        // language is this user's own choice and the server must not overwrite
-        // it just because the response key was absent.
-        const hadLanguage = hasStoredLanguage();
-        if (!hadLanguage) writeStoredLanguage(payload.language);
-        if (!hasStoredResponseLanguage()) {
+        if (!isAppLanguage(payload.language)) {
+          if (stillCurrent()) applyLocalCache();
+          return;
+        }
+        if (!stillCurrent()) return;
+        writeStoredLanguage(payload.language);
+        writeStoredResponseLanguage(
           // A backend that predates the split sends no response_language;
           // resolveResponseLanguage inherits the interface locale, matching
           // what the server does for a legacy interface.json.
-          writeStoredResponseLanguage(
-            resolveResponseLanguage(
-              typeof payload.response_language === "string"
-                ? payload.response_language
-                : null,
-              payload.language,
-            ),
-          );
-        }
-        if (!cancelled && !hadLanguage) setLanguageState(payload.language);
+          resolveResponseLanguage(
+            typeof payload.response_language === "string"
+              ? payload.response_language
+              : null,
+            payload.language,
+          ),
+        );
+        setLanguageState(payload.language);
+        setLanguageReady(true);
       } catch {
-        // Offline or unauthenticated: keep the local default.
+        if (stillCurrent()) applyLocalCache();
       } finally {
-        if (fallbackTimer) clearTimeout(fallbackTimer);
-        if (!cancelled) setLanguageReady(true);
+        clearTimeout(fallbackTimer);
+        if (alive && request === generation) setLanguageReady(true);
       }
-    })();
+    };
+
+    const onBoundary = () => {
+      void sync();
+    };
+    window.addEventListener(RECOVERY_PRINCIPAL_CHANGED, onBoundary);
+    if (recoveryPrincipal()) void sync();
+    else
+      void fetchAuthStatus().then(() => {
+        // Auth resolved but no session: reveal the product default. A session
+        // instead fired the boundary event, whose sync sets readiness itself.
+        if (!alive || recoveryPrincipal()) return;
+        setLanguageReady(true);
+      });
     return () => {
-      cancelled = true;
-      if (fallbackTimer) clearTimeout(fallbackTimer);
-      controller.abort();
+      alive = false;
+      generation += 1;
+      window.removeEventListener(RECOVERY_PRINCIPAL_CHANGED, onBoundary);
     };
   }, []);
 

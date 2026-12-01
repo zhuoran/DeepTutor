@@ -590,7 +590,7 @@ class TestJudgeLanguage:
             assert ws.receive_json() == {"type": "done"}
         assert stream.calls[0]["system_prompt"] == _JUDGE_SYSTEM_PROMPTS["de"]
 
-    def test_unsupported_interface_language_falls_back_to_english(
+    def test_unsupported_interface_language_falls_back_to_product_default(
         self, ws_token, reset_spy, monkeypatch
     ):
         monkeypatch.setattr(quiz_judge, "get_response_language", lambda *, default: "klingon")
@@ -601,7 +601,7 @@ class TestJudgeLanguage:
             assert ws.receive_json() == {"type": "started"}
             assert ws.receive_json() == {"type": "text", "content": "ok"}
             assert ws.receive_json() == {"type": "done"}
-        assert stream.calls[0]["system_prompt"] == _JUDGE_SYSTEM_PROMPTS["en"]
+        assert stream.calls[0]["system_prompt"] == _JUDGE_SYSTEM_PROMPTS["zh"]
 
     def test_supported_languages_mirror_available_prompts(self):
         assert SUPPORTED_JUDGE_LANGUAGES == frozenset(_JUDGE_SYSTEM_PROMPTS)

@@ -46,7 +46,9 @@ export default function RegisterPage() {
     if (result.ok) {
       router.replace("/login?registered=1");
     } else {
-      setError(result.error ?? t("Registration failed"));
+      // Same as login: the closed-registration detail is English; translate
+      // the known ones, pass unknown ones through unchanged.
+      setError(t(result.error ?? "Registration failed"));
       setLoading(false);
     }
   }

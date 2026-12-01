@@ -204,8 +204,10 @@ def _static_choices(
 
 
 def _interface_specs() -> list[SettingSpec]:
-    language_read = _read_ui("language", "en")
-    response_read = _read_ui("response_language", "en")
+    # Fallback when the stored ui settings lack the key — same product default
+    # as DEFAULT_UI_SETTINGS (D050).
+    language_read = _read_ui("language", "zh")
+    response_read = _read_ui("response_language", "zh")
     theme_read = _read_ui("theme", "system")
     return [
         SettingSpec(
