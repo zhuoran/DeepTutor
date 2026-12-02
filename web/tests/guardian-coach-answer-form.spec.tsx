@@ -10,11 +10,16 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import GuardianSettingsPage from "@/features/settings/sections/GuardianSettingsSection";
 import {
   arrangeRetest,
+  confirmCoachParentSummary,
+  fetchCoachHandovers,
+  fetchCoachParentSummaries,
+  fetchCoachTodos,
   getCoachAnswers,
   getCoachEvidence,
   getCoachTasks,
   getGuardianMaterials,
   getRetestCandidates,
+  listCoachPhotos,
   listGuardianRelationships,
   listRetests,
   recordCoachAnswer,
@@ -38,6 +43,18 @@ vi.mock("@/lib/guardian-api", () => ({
   arrangeRetest: vi.fn(),
   listRetests: vi.fn(),
   decideRetest: vi.fn(),
+  // Z21：照片面板的调用链（未 mock 时 upload 后重载等路径会崩）
+  listCoachPhotos: vi.fn(),
+  uploadCoachPhoto: vi.fn(),
+  recognizeCoachPhoto: vi.fn(),
+  coachPhotoFileUrl: vi.fn((id: string) => `/photos/${id}/file`),
+  coachRecognitionCropUrl: vi.fn((id: string) => `/recognitions/${id}/crop`),
+  // Z23：待办/交接/摘要面板的调用链
+  fetchCoachTodos: vi.fn(),
+  fetchCoachHandovers: vi.fn(),
+  saveCoachHandover: vi.fn(),
+  fetchCoachParentSummaries: vi.fn(),
+  confirmCoachParentSummary: vi.fn(),
 }));
 
 vi.mock("@/features/settings/store/useStagedSettings", () => ({
@@ -81,6 +98,39 @@ beforeEach(() => {
     learner_user_id: "u_a",
     student_ref: { id: "stu_A", version: 0 },
     retests: [],
+    engineering_simulation: true,
+  });
+  // Z21：照片工作台默认空负载，未显式 mock 的用例中面板照常渲染
+  vi.mocked(listCoachPhotos).mockResolvedValue({
+    state: "ready",
+    learner_user_id: "u_a",
+    student_ref: { id: "stu_A", version: 0 },
+    photos: [],
+    engineering_simulation: true,
+  });
+  // Z23：待办/交接/摘要默认空负载，未显式 mock 的用例中面板照常渲染
+  vi.mocked(fetchCoachTodos).mockResolvedValue({
+    state: "ready",
+    learner_user_id: "u_a",
+    student_ref: { id: "stu_A", version: 0 },
+    todos: [],
+    engineering_simulation: true,
+  });
+  vi.mocked(fetchCoachHandovers).mockResolvedValue({
+    current: null,
+    history: [],
+    learner_user_id: "u_a",
+    student_ref: { id: "stu_A", version: 0 },
+    engineering_simulation: true,
+  });
+  vi.mocked(fetchCoachParentSummaries).mockResolvedValue({
+    learner_user_id: "u_a",
+    student_ref: { id: "stu_A", version: 0 },
+    anchor_assignment_ref: { id: "asg_1", version: 1 },
+    objective_ref: { id: "obj_1", version: 1 },
+    current_sha: "0".repeat(64),
+    prefill: "【工程模拟演练】",
+    summaries: [],
     engineering_simulation: true,
   });
 });
@@ -189,6 +239,8 @@ it("submits school original answer from the page and displays confirmed review",
         stem: "6.8 x 3 = ?",
         answer: "20.4",
         grading_note: "Align decimals",
+        // Z21：手录确认时 recognition_id 为 null；照片草稿确认时回链识别行。
+        recognition_id: null,
       },
       expect.any(AbortSignal),
     );

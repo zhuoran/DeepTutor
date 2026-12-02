@@ -706,3 +706,201 @@ export function coachRecognitionCropUrl(recognitionId: string): string {
     `/api/student-today/coach/photo-intake/recognitions/${encodeURIComponent(recognitionId)}/crop`,
   );
 }
+
+// ---------------------------------------------------------------------------
+// Z23 两人交接与家长反馈：教练待办（只读投影）/ append-only 交接链（CAS）/
+// 家长摘要（预填草稿 → 教练显式确认，版本与事实指纹可回查）。
+// ---------------------------------------------------------------------------
+
+export interface CoachHandoverRow {
+  handover_id: string;
+  student_id: string;
+  parent_handover_id: string | null;
+  owner_user_id: string | null;
+  owner_username: string | null;
+  next_step: string;
+  next_check_at: string | null;
+  note: string;
+  operator_user_id: string;
+  operator_username: string | null;
+  created_at: string;
+}
+
+export interface CoachTodoHandoverState {
+  handover_id: string;
+  owner_user_id: string | null;
+  owner_username?: string | null;
+  next_step: string;
+  next_check_at: string | null;
+  updated_at: string;
+  operator_user_id: string;
+  operator_username?: string | null;
+}
+
+export interface CoachTodoItem {
+  category:
+    | "retest_review"
+    | "retest_due"
+    | "check_due"
+    | "handover_check_due";
+  student_id: string;
+  objective_ref: CoachRef | null;
+  anchor_assignment_ref: CoachRef | null;
+  retest_id: string | null;
+  retest_assignment_ref: CoachRef | null;
+  retest_due_at: string | null;
+  retest_next_check_at: string | null;
+  retest_decision: string | null;
+  triggered_at: string;
+  school_answer: {
+    answer_ref: string;
+    stem: string;
+    answer: string;
+    grading_note: string;
+    created_at: string;
+    assignment_ref: CoachRef;
+  } | null;
+  hints: { count: number; first_at: string | null; last_at: string | null };
+  latest_independent: {
+    attempt_id: string;
+    result: string;
+    at: string;
+  } | null;
+  handover: CoachTodoHandoverState | null;
+  suggested_next_step: string;
+}
+
+export interface CoachTodosResponse {
+  state: "ready" | "empty";
+  learner_user_id: string;
+  student_ref: CoachRef;
+  todos: CoachTodoItem[];
+  engineering_simulation: boolean;
+}
+
+export interface CoachHandoversResponse {
+  current: CoachHandoverRow | null;
+  history: CoachHandoverRow[];
+  learner_user_id: string;
+  student_ref: CoachRef;
+  engineering_simulation: boolean;
+}
+
+export interface CoachHandoverSavePayload {
+  learner_user_id: string;
+  base_handover_id: string | null;
+  owner_user_id: string | null;
+  next_step: string;
+  next_check_at: string | null;
+  note: string;
+}
+
+export interface CoachHandoverSaveResponse {
+  handover: CoachHandoverRow;
+  duplicate: boolean;
+  learner_user_id: string;
+  student_ref: CoachRef;
+  engineering_simulation: boolean;
+}
+
+export interface CoachParentSummaryRow {
+  summary_id: string;
+  student_id: string;
+  objective_ref: CoachRef;
+  content: string;
+  evidence_refs: Record<string, unknown>;
+  evidence_sha256: string;
+  confirmed_by: string;
+  confirmed_by_username: string | null;
+  confirmed_at: string;
+  stale: boolean;
+}
+
+export interface CoachParentSummariesResponse {
+  learner_user_id: string;
+  student_ref: CoachRef;
+  anchor_assignment_ref: CoachRef;
+  objective_ref: CoachRef;
+  current_sha: string;
+  prefill: string;
+  summaries: CoachParentSummaryRow[];
+  engineering_simulation: boolean;
+}
+
+export interface CoachParentSummaryConfirmResponse {
+  summary: CoachParentSummaryRow;
+  duplicate: boolean;
+  current_sha: string;
+  learner_user_id: string;
+  student_ref: CoachRef;
+  engineering_simulation: boolean;
+}
+
+export function fetchCoachTodos(
+  learnerUserId: string,
+  signal?: AbortSignal,
+): Promise<CoachTodosResponse> {
+  return request<CoachTodosResponse>(
+    `/api/student-today/coach/todos?learner_user_id=${encodeURIComponent(learnerUserId)}`,
+    { signal },
+  );
+}
+
+export function fetchCoachHandovers(
+  learnerUserId: string,
+  signal?: AbortSignal,
+): Promise<CoachHandoversResponse> {
+  return request<CoachHandoversResponse>(
+    `/api/student-today/coach/handovers?learner_user_id=${encodeURIComponent(learnerUserId)}`,
+    { signal },
+  );
+}
+
+export function saveCoachHandover(
+  payload: CoachHandoverSavePayload,
+  signal?: AbortSignal,
+): Promise<CoachHandoverSaveResponse> {
+  return request<CoachHandoverSaveResponse>(
+    "/api/student-today/coach/handovers",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+  );
+}
+
+export function fetchCoachParentSummaries(
+  learnerUserId: string,
+  anchorRef: CoachRef,
+  signal?: AbortSignal,
+): Promise<CoachParentSummariesResponse> {
+  return request<CoachParentSummariesResponse>(
+    `/api/student-today/coach/parent-summaries?learner_user_id=${encodeURIComponent(
+      learnerUserId,
+    )}&assignment_id=${encodeURIComponent(anchorRef.id)}&assignment_version=${anchorRef.version}`,
+    { signal },
+  );
+}
+
+export function confirmCoachParentSummary(
+  learnerUserId: string,
+  anchorRef: CoachRef,
+  content: string,
+  signal?: AbortSignal,
+): Promise<CoachParentSummaryConfirmResponse> {
+  return request<CoachParentSummaryConfirmResponse>(
+    "/api/student-today/coach/parent-summaries",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        learner_user_id: learnerUserId,
+        assignment_ref: anchorRef,
+        content,
+      }),
+      signal,
+    },
+  );
+}

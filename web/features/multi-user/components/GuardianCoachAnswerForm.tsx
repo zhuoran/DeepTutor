@@ -25,6 +25,9 @@ import {
 } from "@/lib/guardian-api";
 import { formatDate, type Language } from "@/lib/datetime";
 import { PhotoIntakePanel } from "@/features/multi-user/components/PhotoIntakePanel";
+import { CoachHandoverCard } from "@/features/multi-user/components/CoachHandoverCard";
+import { CoachTodoPanel } from "@/features/multi-user/components/CoachTodoPanel";
+import { ParentSummaryPanel } from "@/features/multi-user/components/ParentSummaryPanel";
 
 interface Props {
   learnerUserId: string;
@@ -717,11 +720,20 @@ export function GuardianCoachAnswerForm({
   const [loadingEvidence, setLoadingEvidence] = useState(false);
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [evidenceReloadKey, setEvidenceReloadKey] = useState(0);
+  // Z23：待办/交接/摘要共用刷新计数（复测变化、交接保存、任务下发都会改变事实）。
+  const [followupReloadKey, setFollowupReloadKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const loadedScopeRef = useRef<string>("");
 
   const handleRetestChanged = useCallback(() => {
     setEvidenceReloadKey((prev) => prev + 1);
+    // Z23：复测安排/判定会改变待办投影与摘要事实指纹，一并联动刷新。
+    setFollowupReloadKey((prev) => prev + 1);
+  }, []);
+
+  // Z23：交接保存成功后刷新待办与摘要（摘要 prefill/stale 含最新交接链）。
+  const handleFollowupChanged = useCallback(() => {
+    setFollowupReloadKey((prev) => prev + 1);
   }, []);
 
   useEffect(() => {
@@ -875,6 +887,16 @@ export function GuardianCoachAnswerForm({
     setError(null);
   };
 
+  // Z23：待办「打开锚定任务」→ 回到既有任务流；找不到精确版本时不动作（待办卡内证据自足）。
+  const handleOpenTodoAnchor = (ref: CoachRef) => {
+    const target = tasks.find(
+      (item) =>
+        item.assignment_ref.id === ref.id &&
+        item.assignment_ref.version === ref.version,
+    );
+    if (target) handleTaskChange(taskKey(target));
+  };
+
   // Z21：照片识别草稿填入表单供教练更正；recognition_id 随确认事务回链。
   const handlePhotoDraft = (draft: {
     stem: string;
@@ -928,6 +950,8 @@ export function GuardianCoachAnswerForm({
             : item,
         ),
       );
+      // Z23：原答确认并下发后，摘要事实指纹已变化，静默刷新摘要待验状态。
+      setFollowupReloadKey((prev) => prev + 1);
     } catch (reason: unknown) {
       if (gen !== requestGen.current || controller.signal.aborted) return;
       setError((reason as Error).message);
@@ -959,6 +983,23 @@ export function GuardianCoachAnswerForm({
         <p className="mb-3 rounded-md bg-red-500/10 px-3 py-2 text-xs text-red-600">
           {error}
         </p>
+      )}
+
+      {/* Z23 教练待办：只投影复测/交接链真实事实（待复核/到期/跟进检查），
+          每条可打开锚定任务回到既有原答/帮助/复测证据流；复测或交接变化后联动刷新。 */}
+      {!loading && tasksState !== "unbound" && (
+        <div className="mb-4 space-y-3">
+          <CoachTodoPanel
+            learnerUserId={learnerUserId}
+            reloadKey={followupReloadKey}
+            onSelectTask={handleOpenTodoAnchor}
+          />
+          {/* Z23 教练交接：append-only 链 + CAS 防并发覆盖；第二人刷新/重登后接手。 */}
+          <CoachHandoverCard
+            learnerUserId={learnerUserId}
+            onChanged={handleFollowupChanged}
+          />
+        </div>
       )}
 
       {loading ? (
@@ -1529,6 +1570,18 @@ export function GuardianCoachAnswerForm({
               learnerUserId={learnerUserId}
               onDraft={handlePhotoDraft}
               canFillDraft={false}
+            />
+          )}
+
+          {/* Z23 家长摘要：同锚定任务（已下发）挂载；key 绑定学员+锚定任务，切换即
+              整体重挂（草稿区天然重置为最新事实预填）；教练显式确认后保存版本，
+              事实更新后旧版本标「不涵盖新事实」，仅教练端保存回看不自动发送。 */}
+          {selectedTask && selectedTask.status !== "draft" && (
+            <ParentSummaryPanel
+              key={`${learnerUserId}|${selectedTask.assignment_ref.id}@${selectedTask.assignment_ref.version}`}
+              learnerUserId={learnerUserId}
+              anchorRef={selectedTask.assignment_ref}
+              reloadKey={followupReloadKey}
             />
           )}
         </div>
