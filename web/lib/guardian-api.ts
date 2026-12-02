@@ -316,6 +316,34 @@ export interface StudentTaskRetest {
   is_due: boolean;
 }
 
+export class GuardianApiError extends Error {
+  status: number;
+  code: string | null;
+
+  constructor(message: string, status: number, code: string | null) {
+    super(message);
+    this.name = "GuardianApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function extractErrorCode(value: unknown): string | null {
+  if (typeof value !== "object" || value === null || !("detail" in value)) {
+    return null;
+  }
+  const detail = (value as { detail: unknown }).detail;
+  if (
+    typeof detail === "object" &&
+    detail !== null &&
+    "code" in detail &&
+    typeof (detail as { code: unknown }).code === "string"
+  ) {
+    return (detail as { code: string }).code;
+  }
+  return null;
+}
+
 function extractDetail(value: unknown): string | null {
   if (typeof value !== "object" || value === null || !("detail" in value)) {
     return null;
@@ -336,7 +364,13 @@ function extractDetail(value: unknown): string | null {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await apiFetch(apiUrl(path), init);
   const data: unknown = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(extractDetail(data) ?? "Request failed");
+  if (!res.ok) {
+    throw new GuardianApiError(
+      extractDetail(data) ?? "Request failed",
+      res.status,
+      extractErrorCode(data),
+    );
+  }
   return data as T;
 }
 
@@ -744,6 +778,8 @@ export interface CoachTodoItem {
     | "check_due"
     | "handover_check_due";
   student_id: string;
+  learner_user_id: string | null;
+  learner_username: string | null;
   objective_ref: CoachRef | null;
   anchor_assignment_ref: CoachRef | null;
   retest_id: string | null;
@@ -772,10 +808,16 @@ export interface CoachTodoItem {
 
 export interface CoachTodosResponse {
   state: "ready" | "empty";
-  learner_user_id: string;
-  student_ref: CoachRef;
+  // 单学生模式=该学员；跨学生汇总模式=null
+  learner_user_id: string | null;
+  student_ref: CoachRef | null;
   todos: CoachTodoItem[];
   engineering_simulation: boolean;
+}
+
+export interface CoachAuthorizedCoach {
+  user_id: string;
+  username: string | null;
 }
 
 export interface CoachHandoversResponse {
@@ -783,6 +825,7 @@ export interface CoachHandoversResponse {
   history: CoachHandoverRow[];
   learner_user_id: string;
   student_ref: CoachRef;
+  authorized_coaches: CoachAuthorizedCoach[];
   engineering_simulation: boolean;
 }
 
@@ -800,6 +843,7 @@ export interface CoachHandoverSaveResponse {
   duplicate: boolean;
   learner_user_id: string;
   student_ref: CoachRef;
+  authorized_coaches: CoachAuthorizedCoach[];
   engineering_simulation: boolean;
 }
 
@@ -837,11 +881,15 @@ export interface CoachParentSummaryConfirmResponse {
 }
 
 export function fetchCoachTodos(
-  learnerUserId: string,
+  // 不传=跨学生汇总（服务端按教练授权范围聚合）
+  learnerUserId?: string | null,
   signal?: AbortSignal,
 ): Promise<CoachTodosResponse> {
+  const query = learnerUserId
+    ? `?learner_user_id=${encodeURIComponent(learnerUserId)}`
+    : "";
   return request<CoachTodosResponse>(
-    `/api/student-today/coach/todos?learner_user_id=${encodeURIComponent(learnerUserId)}`,
+    `/api/student-today/coach/todos${query}`,
     { signal },
   );
 }
@@ -888,18 +936,24 @@ export function confirmCoachParentSummary(
   learnerUserId: string,
   anchorRef: CoachRef,
   content: string,
+  // 确认时绑定编辑时所见事实指纹；期间有新事实服务端 409 拒绝静默盖章
+  expectedSha256?: string | null,
   signal?: AbortSignal,
 ): Promise<CoachParentSummaryConfirmResponse> {
+  const body: Record<string, unknown> = {
+    learner_user_id: learnerUserId,
+    assignment_ref: anchorRef,
+    content,
+  };
+  if (expectedSha256) {
+    body.expected_evidence_sha256 = expectedSha256;
+  }
   return request<CoachParentSummaryConfirmResponse>(
     "/api/student-today/coach/parent-summaries",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        learner_user_id: learnerUserId,
-        assignment_ref: anchorRef,
-        content,
-      }),
+      body: JSON.stringify(body),
       signal,
     },
   );

@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { CoachTodoPanel } from "@/features/multi-user/components/CoachTodoPanel";
 import { GuardianCoachAnswerForm } from "@/features/multi-user/components/GuardianCoachAnswerForm";
 import { GuardianReadingReport } from "@/features/multi-user/components/GuardianReadingReport";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -22,6 +23,8 @@ import {
   revokeMyGuardianRelationship,
   type GuardianExtension,
   type GuardianMaterial,
+  type CoachRef,
+  type CoachTodoItem,
   type GuardianRelationship,
   type GuardianReport,
   type GuardianRestrictions,
@@ -66,6 +69,24 @@ export default function GuardianSettingsPage() {
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Z23 review 修复（B1）：跨学生待办汇总入口——点击条目=选中学生并把其精确版本
+  // 锚定任务带入表单（seq 递增保证同学生再次点击也重挂载消费）。
+  const [todoReloadKey, setTodoReloadKey] = useState(0);
+  const [todoOpenSeq, setTodoOpenSeq] = useState(0);
+  const [pendingAnchor, setPendingAnchor] = useState<CoachRef | null>(null);
+
+  const handleOpenStudentTodo = (item: CoachTodoItem) => {
+    const relationship = relationships.find(
+      (entry) => entry.learner_user_id === item.learner_user_id,
+    );
+    if (!relationship) return;
+    if (item.anchor_assignment_ref) {
+      setPendingAnchor(item.anchor_assignment_ref);
+    }
+    setTodoOpenSeq((prev) => prev + 1);
+    setTodoReloadKey((prev) => prev + 1);
+    void selectLearner(relationship);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -198,6 +219,13 @@ export default function GuardianSettingsPage() {
         </p>
       )}
 
+      {!loading && (
+        <CoachTodoPanel
+          reloadKey={todoReloadKey}
+          onSelectTodo={handleOpenStudentTodo}
+        />
+      )}
+
       {loading ? (
         <p className="mt-8 text-sm text-[var(--muted-foreground)]">
           {t("Loading guardian relationships…")}
@@ -288,12 +316,14 @@ export default function GuardianSettingsPage() {
 
           {can("assign_materials") && (
             <GuardianCoachAnswerForm
-              key={selectedRelationship.learner_user_id}
+              key={`${selectedRelationship.learner_user_id}:${todoOpenSeq}`}
               learnerUserId={selectedRelationship.learner_user_id}
               learnerUsername={
                 report?.learner.username ??
                 selectedRelationship.learner_username
               }
+              anchorRequest={pendingAnchor}
+              onAnchorConsumed={() => setPendingAnchor(null)}
             />
           )}
 

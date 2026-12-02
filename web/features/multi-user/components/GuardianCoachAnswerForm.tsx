@@ -32,6 +32,11 @@ import { ParentSummaryPanel } from "@/features/multi-user/components/ParentSumma
 interface Props {
   learnerUserId: string;
   learnerUsername: string;
+  // Z23 review 修复（B1）：设置页跨学生待办点击带入的精确锚定任务。
+  // 父组件通过重挂载（key 变化）保证每次点击都拿到新值；表单在任务加载完成
+  // 后优先选中锚定任务并回调清除。
+  anchorRequest?: CoachRef | null;
+  onAnchorConsumed?: () => void;
 }
 
 function taskKey(task: CoachTaskItem): string {
@@ -691,12 +696,18 @@ function RetestPanel({
 export function GuardianCoachAnswerForm({
   learnerUserId,
   learnerUsername,
+  anchorRequest = null,
+  onAnchorConsumed,
 }: Props) {
   const { t, i18n } = useTranslation();
   const requestGen = useRef(0);
   const submitAbort = useRef<AbortController | null>(null);
   const reviewAbort = useRef<AbortController | null>(null);
   const evidenceAbort = useRef<AbortController | null>(null);
+  // 挂载时快照锚定请求与消费回调：父组件用 key 重挂载保证新点击生效，表单不需要
+  // 响应式追踪（也不把回调加入加载 effect 依赖，避免父组件渲染触发重复拉取）。
+  const anchorRequestRef = useRef<CoachRef | null>(anchorRequest);
+  const onAnchorConsumedRef = useRef(onAnchorConsumed);
 
   const [loading, setLoading] = useState(true);
   const [tasksState, setTasksState] = useState<"ready" | "empty" | "unbound">(
@@ -767,11 +778,21 @@ export function GuardianCoachAnswerForm({
         if (gen !== requestGen.current) return;
         setTasksState(res.state);
         setTasks(res.tasks);
+        // 待办锚定优先于默认 draft 偏好：跨学生待办点击必须落在精确版本任务上。
+        const anchor = anchorRequestRef.current;
+        const anchored = anchor
+          ? res.tasks.find(
+              (item) =>
+                item.assignment_ref.id === anchor.id &&
+                item.assignment_ref.version === anchor.version,
+            )
+          : undefined;
         const preferred =
-          res.tasks.find((item) => item.status === "draft") ?? res.tasks[0];
+          anchored ?? res.tasks.find((item) => item.status === "draft") ?? res.tasks[0];
         if (preferred) {
           setSelectedKey(taskKey(preferred));
         }
+        if (anchor) onAnchorConsumedRef.current?.();
       })
       .catch((reason: unknown) => {
         if (gen !== requestGen.current || controller.signal.aborted) return;

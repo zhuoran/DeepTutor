@@ -21,6 +21,10 @@
   append-only 链，写入前 base 校验（CAS）防并发覆盖，负责人只是标签不改权限；
   家长摘要教练显式确认后保存版本与事实指纹，事实更新后旧快照标 stale，仅教练端
   保存回看，不自动发送、不调 LLM。
+- Z23 review 修复：待办不传 learner_user_id=跨学生聚合（仅真实授权+已绑定学员）；
+  交接接口返回该学员全部授权教练（负责人下拉可指派第二教练）；摘要确认携带
+  expected_evidence_sha256（编辑时指纹），写事务内比对，期间有新事实→409 冲突
+  不自动盖章；跟进检查到期显示该轮真实独立作答（新轮无答不借旧轮）。
 """
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from deeptutor.api.routers.auth import require_auth
 from deeptutor.api.routers.student_today import PrivateTaskRoute, _err
 from deeptutor.multi_user.context import get_current_user
-from deeptutor.multi_user.guardians import guardian_can_access
+from deeptutor.multi_user.guardians import guardian_can_access, list_relationships
 from deeptutor.multi_user.identity import get_user_by_id
 from deeptutor.student_today import coach_followup, ledger_core, photo_intake
 from deeptutor.student_today.binding import BindingConfigError, binding_path_from_env, load_binding
@@ -135,11 +139,17 @@ class HandoverSaveRequest(BaseModel):
 
 
 class ParentSummarySaveRequest(BaseModel):
-    """Z23 摘要确认：objective_ref 由服务端按 assignment_ref 从台账派生，不接受客户端指定。"""
+    """Z23 摘要确认：objective_ref 由服务端按 assignment_ref 从台账派生，不接受客户端指定。
+
+    expected_evidence_sha256=教练看到草稿时的事实指纹（GET 返回的 current_sha）；
+    服务端在写事务内重算比对，期间有新事实→409，不把确认瞬间的指纹盖到旧草稿上。
+    不传=向后兼容（旧客户端），不推荐。
+    """
     model_config = ConfigDict(extra="forbid")
     learner_user_id: str = Field(min_length=1, max_length=128)
     assignment_ref: _Ref
     content: str = Field(min_length=1, max_length=coach_followup.MAX_SUMMARY_CONTENT)
+    expected_evidence_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 def _learner_student(coach_id: str, learner_user_id: str) -> str:
@@ -732,6 +742,12 @@ def coach_recognition_crop(
 # ---------------------------------------------------------------------------
 
 
+def _username_of(user_id: str | None) -> str | None:
+    """user id → username；不存在时返回 None，不虚构显示名。"""
+    found = get_user_by_id(user_id) if user_id else None
+    return found[0] if found else None
+
+
 def _with_usernames(row: dict | None, extra_fields: tuple[str, ...] = ()) -> dict | None:
     """user id → username 显示名组装（交接 owner/operator、摘要 confirmed_by）；
     用户不存在时显示 None 不虚构。"""
@@ -739,34 +755,85 @@ def _with_usernames(row: dict | None, extra_fields: tuple[str, ...] = ()) -> dic
         return None
     enriched = dict(row)
     for field in ("owner_user_id", "operator_user_id", *extra_fields):
-        user_id = row.get(field)
-        found = get_user_by_id(user_id) if user_id else None
-        enriched[field.removesuffix("_user_id") + "_username"] = found[0] if found else None
+        enriched[field.removesuffix("_user_id") + "_username"] = _username_of(row.get(field))
     return enriched
+
+
+def _coach_students(coach_id: str) -> list[tuple[str, str]]:
+    """教练已授权 assign_materials 且已绑定 student_today 的 (learner_user_id, student_id)。
+
+    Z23 修复 B1：跨学生待办聚合范围只取真实授权+真实绑定，未绑定的学员跳过
+    （单学生入口仍按 _learner_student 404 如实提示）。
+    """
+    try:
+        binding = load_binding(binding_path_from_env())
+    except BindingConfigError:
+        raise _err(503, "binding_config_error", "绑定配置异常。") from None
+    pairs: list[tuple[str, str]] = []
+    for rel in list_relationships(guardian_user_id=coach_id):
+        if "assign_materials" not in rel.get("permissions", []):
+            continue
+        student_id = binding.get(rel.get("learner_user_id"))
+        if student_id is None:
+            continue
+        pairs.append((rel["learner_user_id"], student_id))
+    return pairs
+
+
+def _authorized_coaches(learner_user_id: str) -> list[dict]:
+    """该学员全部已授权 assign_materials 的教练（含本人），按用户名稳定序。
+
+    Z23 修复 B2：负责人下拉的数据源从"当前教练自己的关系"改为服务端按学员反查，
+    A 才能指派同样已授权的 B；列表只是显示辅助，不授予任何数据权限。
+    """
+    coaches = [
+        {
+            "user_id": rel["guardian_user_id"],
+            "username": _username_of(rel["guardian_user_id"]) or rel["guardian_user_id"],
+        }
+        for rel in list_relationships(learner_user_id=learner_user_id)
+        if "assign_materials" in rel.get("permissions", [])
+    ]
+    coaches.sort(key=lambda coach: (coach["username"], coach["user_id"]))
+    return coaches
 
 
 @router.get("/student-today/coach/todos")
 def coach_todos(
-    learner_user_id: str = Query(min_length=1, max_length=128),
+    learner_user_id: str | None = Query(default=None, min_length=1, max_length=128),
     payload=Depends(require_auth),
 ) -> dict:
-    """教练待办（只读投影）：在途复测待判定/复测到期未作答/判定后检查到期/交接约定检查到期。"""
+    """教练待办（只读投影）：在途复测待判定/复测到期未作答/判定后检查到期/交接约定检查到期。
+
+    Z23 修复 B1：不传 learner_user_id=聚合该教练全部已授权且已绑定学生（跨学生汇总），
+    每条待办附 learner_user_id/learner_username；传=单学生（既有行为不变）。
+    """
     coach_id = _coach(payload)
-    student_id = _learner_student(coach_id, learner_user_id)
+    if learner_user_id is not None:
+        student_id = _learner_student(coach_id, learner_user_id)
+        targets = [(learner_user_id, student_id)]
+    else:
+        targets = _coach_students(coach_id)
+        student_id = None
+    todos: list[dict] = []
     try:
         with ledger_core.connection(_db_path()) as db:
             tasks, _ = ledger_core.replay(db)
-            handover = coach_followup.latest_handover(db, student_id)
-            todos = coach_followup.coach_todo_items(db, tasks, student_id, handover)
+            for target_learner, target_student in targets:
+                handover = coach_followup.latest_handover(db, target_student)
+                for item in coach_followup.coach_todo_items(db, tasks, target_student, handover):
+                    if item.get("handover"):
+                        item["handover"] = _with_usernames(item["handover"])
+                    item["learner_user_id"] = target_learner
+                    item["learner_username"] = _username_of(target_learner)
+                    todos.append(item)
     except ledger_core.LedgerError:
         raise _err(503, "ledger_error", "待办暂不可用。") from None
-    for item in todos:
-        if item.get("handover"):
-            item["handover"] = _with_usernames(item["handover"])
+    todos.sort(key=lambda item: (ledger_core.timestamp(item["triggered_at"]), item["retest_id"] or ""))
     return {
         "state": "ready" if todos else "empty",
         "learner_user_id": learner_user_id,
-        "student_ref": {"id": student_id, "version": 0},
+        "student_ref": {"id": student_id, "version": 0} if learner_user_id is not None else None,
         "todos": todos,
         "engineering_simulation": True,
     }
@@ -791,6 +858,7 @@ def coach_handovers(
         "student_ref": {"id": student_id, "version": 0},
         "current": _with_usernames(current),
         "history": [_with_usernames(row) for row in history],
+        "authorized_coaches": _authorized_coaches(learner_user_id),
         "engineering_simulation": True,
     }
 
@@ -812,6 +880,10 @@ def save_handover_route(body: HandoverSaveRequest, payload=Depends(require_auth)
             raise _err(400, "invalid_time", "下次检查时间格式不正确。") from None
         if moment <= datetime.now(timezone.utc):
             raise _err(400, "invalid_time", "下次检查时间必须晚于当前时间。")
+    if not body.next_step.strip():
+        raise _err(400, "invalid_next_step", "下一步不能只有空白。")
+    if body.note and not body.note.strip():
+        raise _err(400, "invalid_note", "交接备注不能只有空白。")
     now = now_iso()
     try:
         with ledger_core.connection(_db_path(), write=True) as db:
@@ -835,6 +907,7 @@ def save_handover_route(body: HandoverSaveRequest, payload=Depends(require_auth)
         "duplicate": result["duplicate"],
         "learner_user_id": body.learner_user_id,
         "student_ref": {"id": student_id, "version": 0},
+        "authorized_coaches": _authorized_coaches(body.learner_user_id),
         "engineering_simulation": True,
     }
 
@@ -890,6 +963,8 @@ def confirm_parent_summary(body: ParentSummarySaveRequest, payload=Depends(requi
     coach_id = _coach(payload)
     student_id = _learner_student(coach_id, body.learner_user_id)
     ref = body.assignment_ref.model_dump()
+    if not body.content.strip():
+        raise _err(400, "invalid_content", "摘要内容不能只有空白。")
     now = now_iso()
     try:
         with ledger_core.connection(_db_path(), write=True) as db:
@@ -906,6 +981,13 @@ def confirm_parent_summary(body: ParentSummarySaveRequest, payload=Depends(requi
             current_sha = coach_followup.objective_fingerprint(
                 db, tasks, student_id, objective_ref, handover_id
             )
+            # Z23 修复 B3：确认绑定"教练看到草稿时"的指纹；期间有新事实→明确冲突，
+            # 不把确认瞬间的最新指纹盖到旧草稿上（保留人工编辑，由前端引导核对后重确认）。
+            if body.expected_evidence_sha256 is not None and body.expected_evidence_sha256 != current_sha:
+                raise _err(
+                    409, "summary_facts_changed",
+                    "确认期间有新事实写入，该草稿已不涵盖；请按最新事实核对后重新确认。",
+                )
             retest_state = objective_retest_state(db, student_id, objective_ref)
             latest_retest = retest_state.get("latest_retest") or {}
             result = coach_followup.save_parent_summary(

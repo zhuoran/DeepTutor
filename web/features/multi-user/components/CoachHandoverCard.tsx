@@ -2,16 +2,18 @@
 
 // Z23 教练交接卡：append-only 交接链的当前态 + 编辑保存（CAS）。
 // base=当前最新行 id，过期提交 409 提示刷新（保存失败时自动拉回当前态供第二人
-// 接手，不静默覆盖）；同内容重试幂等；负责人只是标签，下拉只列出对该学生有
-// 「布置学习材料」授权的真实关系，写入仍由服务端按真实授权校验。
+// 接手，不静默覆盖）；同内容重试幂等；负责人只是标签，写入仍由服务端按真实授权
+// 校验。Z23 review 修复（B2）：负责人候选改为服务端 /coach/handovers 返回的
+// authorized_coaches（=对该学生有「布置学习材料」授权的全部教练，含其他教练），
+// 不再客户端过滤本人关系——A 才能在下拉里看到并指派 B。
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
   fetchCoachHandovers,
-  listGuardianRelationships,
   saveCoachHandover,
+  type CoachAuthorizedCoach,
   type CoachHandoverRow,
 } from "@/lib/guardian-api";
 import { formatDate, type Language } from "@/lib/datetime";
@@ -45,9 +47,7 @@ export function CoachHandoverCard({ learnerUserId, onChanged }: Props) {
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
 
-  const [coaches, setCoaches] = useState<
-    { user_id: string; username: string }[]
-  >([]);
+  const [coaches, setCoaches] = useState<CoachAuthorizedCoach[]>([]);
 
   const [nextStep, setNextStep] = useState("");
   const [nextCheckAt, setNextCheckAt] = useState("");
@@ -67,6 +67,8 @@ export function CoachHandoverCard({ learnerUserId, onChanged }: Props) {
         if (currentGen !== gen.current || controller.signal.aborted) return;
         setCurrent(res.current);
         setHistory(res.history);
+        // B2：授权教练清单来自服务端（跨教练可见），不在此处客户端过滤。
+        if (res.authorized_coaches) setCoaches(res.authorized_coaches);
         setListError(null);
       })
       .catch((reason: unknown) => {
@@ -97,40 +99,9 @@ export function CoachHandoverCard({ learnerUserId, onChanged }: Props) {
     return () => {
       gen.current += 1;
       abortRef.current?.abort();
+      saveAbort.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [learnerUserId]);
-
-  // 负责人候选＝对该学生有 assign_materials 授权的现行关系（含本人）；
-  // 列表只作输入便利，写入仍由服务端按真实授权校验。
-  useEffect(() => {
-    const controller = new AbortController();
-    void listGuardianRelationships()
-      .then((rows) => {
-        if (controller.signal.aborted) return;
-        const seen = new Set<string>();
-        const found: { user_id: string; username: string }[] = [];
-        for (const row of rows) {
-          if (
-            row.learner_user_id !== learnerUserId ||
-            row.revoked_at ||
-            !row.permissions.includes("assign_materials") ||
-            seen.has(row.guardian_user_id)
-          ) {
-            continue;
-          }
-          seen.add(row.guardian_user_id);
-          found.push({
-            user_id: row.guardian_user_id,
-            username: row.guardian_username,
-          });
-        }
-        setCoaches(found);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setCoaches([]);
-      });
-    return () => controller.abort();
   }, [learnerUserId]);
 
   const handleSubmit = (event: React.FormEvent) => {
@@ -161,6 +132,7 @@ export function CoachHandoverCard({ learnerUserId, onChanged }: Props) {
             ? t("Saved (duplicate, no new record)")
             : t("Handover saved"),
         );
+        if (res.authorized_coaches) setCoaches(res.authorized_coaches);
         setNextStep("");
         setNextCheckAt("");
         setOwnerId("");

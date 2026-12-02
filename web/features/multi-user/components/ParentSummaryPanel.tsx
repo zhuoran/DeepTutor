@@ -3,6 +3,9 @@
 // Z23 家长摘要：按当前锚定任务拉取事实预填草稿（服务端只回查真实证据，不调 LLM、
 // 不自动外发），教练可编辑后显式确认保存；每版定格确认人与事实指纹，新事实到来后
 // 旧版本标「未涵盖新证据」，旧版本仍可回查、不覆写。
+// Z23 review 修复（B3）：确认时把编辑时所见的 current_sha 作为
+// expected_evidence_sha256 传给服务端；期间有新事实写入则服务端 409 拒绝，前端
+// 拉回最新证据并提示核对后重确认——不把确认瞬间的指纹盖到旧草稿上冒充涵盖。
 //
 // 加载语义：父组件用 key 绑定学员+锚定任务，切换即整体重挂（草稿区天然重置）；
 // reloadKey 变化＝静默刷新（已存版本与 stale 标记更新，教练已手动编辑的草稿不自动
@@ -15,6 +18,7 @@ import { useTranslation } from "react-i18next";
 import {
   confirmCoachParentSummary,
   fetchCoachParentSummaries,
+  GuardianApiError,
   type CoachParentSummariesResponse,
   type CoachRef,
 } from "@/lib/guardian-api";
@@ -97,6 +101,7 @@ export function ParentSummaryPanel({ learnerUserId, anchorRef, reloadKey }: Prop
     return () => {
       gen.current += 1;
       abortRef.current?.abort();
+      confirmAbort.current?.abort();
     };
   }, [load, reloadKey]);
 
@@ -120,10 +125,13 @@ export function ParentSummaryPanel({ learnerUserId, anchorRef, reloadKey }: Prop
     setConfirming(true);
     setConfirmError(null);
     setConfirmedMessage(null);
+    // B3：绑定编辑时所见的指纹；服务端不等=期间有新事实→409，不静默盖章。
+    const expectedSha = data?.current_sha ?? null;
     void confirmCoachParentSummary(
       learnerUserId,
       { id: anchorRef.id, version: anchorRef.version },
       contentRef.current.trim(),
+      expectedSha,
       controller.signal,
     )
       .then((res) => {
@@ -137,6 +145,20 @@ export function ParentSummaryPanel({ learnerUserId, anchorRef, reloadKey }: Prop
       })
       .catch((reason: unknown) => {
         if (controller.signal.aborted) return;
+        if (
+          reason instanceof GuardianApiError &&
+          reason.code === "summary_facts_changed"
+        ) {
+          // 保留手动编辑；静默拉回最新证据（未编辑过的草稿会更新预填），
+          // 教练核对后再确认，第二次确认自动带新指纹。
+          setConfirmError(
+            t(
+              "New facts arrived while confirming; the latest evidence has been loaded. Please review and confirm again.",
+            ),
+          );
+          load(false);
+          return;
+        }
         setConfirmError((reason as Error).message);
       })
       .finally(() => {

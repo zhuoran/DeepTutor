@@ -121,6 +121,7 @@ beforeEach(() => {
     history: [],
     learner_user_id: "u_a",
     student_ref: { id: "stu_A", version: 0 },
+    authorized_coaches: [],
     engineering_simulation: true,
   });
   vi.mocked(fetchCoachParentSummaries).mockResolvedValue({

@@ -26,7 +26,6 @@ from deeptutor.student_today.service import (
     objective_next_step,
     objective_retest_state,
     objective_task_evidence,
-    project_hints,
     retest_is_due,
 )
 
@@ -98,12 +97,12 @@ def _summary_view(row: dict) -> dict:
 
 
 def latest_handover(db, student_id: str) -> dict | None:
-    """该学生当前交接态＝最新一行（created_at+handover_id 稳定序，同 coach_retest_list）。"""
+    """该学生当前交接态＝最新一行（rowid=插入序，同秒多行也稳定取真正最新）。"""
     if not _table_present(db, HANDOVERS_TABLE):
         return None
     row = db.execute(
         f"SELECT {', '.join(_HANDOVER_COLUMNS)} FROM {HANDOVERS_TABLE} "
-        "WHERE student_id=? ORDER BY created_at DESC, handover_id DESC LIMIT 1",
+        "WHERE student_id=? ORDER BY rowid DESC LIMIT 1",
         (student_id,),
     ).fetchone()
     return _handover_view(dict(zip(_HANDOVER_COLUMNS, row, strict=True))) if row else None
@@ -250,7 +249,6 @@ def coach_todo_items(
         view = retests[retest_id]
         anchor_task = tasks.get(ledger_core.task_key(student_id, view["anchor_ref"]))
         school_answer = None
-        hints = {"count": 0, "first_at": None, "last_at": None}
         if anchor_task is not None:
             evidence = anchor_task.get("coach_answer")
             if evidence is not None:
@@ -260,20 +258,34 @@ def coach_todo_items(
                     "grading_note": grading_note, "created_at": created_at,
                     "assignment_ref": dict(anchor_task["assignment_ref"]),
                 }
-            ended = [ledger_core.timestamp(hint["at"]) for hint in project_hints(anchor_task)]
-            if ended:
-                hints = {"count": len(ended), "first_at": min(ended), "last_at": max(ended)}
+        # 提示统计＝同目标全部任务（与家长摘要预填同口径）；时间保持 ISO 字符串可回查。
+        hint_times = [
+            hint["at"]
+            for entry in objective_task_evidence(db, tasks, student_id, objective_ref)
+            for hint in entry["hints"]
+        ]
+        hints = {
+            "count": len(hint_times),
+            "first_at": min(hint_times) if hint_times else None,
+            "last_at": max(hint_times) if hint_times else None,
+        }
         latest_independent = None
-        if category == "retest_review":
-            delayed = _delayed_attempts(
-                tasks.get(ledger_core.task_key(student_id, view["assignment_ref"]))
-            )
+        if category in ("retest_review", "check_due"):
+            # Z23 修复 B4：读"该轮"复测任务上的真实独立作答；新轮未作答不借旧轮结果冒充。
+            if category == "check_due":
+                delayed = _delayed_attempts(
+                    tasks.get(ledger_core.task_key(student_id, view["assignment_ref"]))
+                )
             if delayed:
                 latest_independent = {
                     "attempt_id": delayed[-1]["attempt_id"],
                     "result": delayed[-1]["result"],
                     "at": delayed[-1]["ended_at"],
                 }
+        if category == "retest_review" and latest_independent is not None:
+            suggested_next_step = "已有独立复测作答，请核对算理并给出判定。"
+        else:
+            suggested_next_step = objective_next_step(state)
         items.append({
             "category": category,
             "student_id": student_id,
@@ -289,7 +301,7 @@ def coach_todo_items(
             "hints": hints,
             "latest_independent": latest_independent,
             "handover": dict(handover_state) if handover_state else None,
-            "suggested_next_step": objective_next_step(state),
+            "suggested_next_step": suggested_next_step,
         })
     # 学生级：交接约定的下次检查时间已到→交接跟进到期（漏跟检查，学生级至多一条）。
     if handover is not None and handover.get("next_check_at"):
@@ -436,8 +448,7 @@ def parent_summary_prefill(
             break
     learning_attempts = 0
     delayed: list[tuple[str, str, str]] = []  # (attempt_id, effective_result, ended_at)
-    hint_count = 0
-    first_hint_at = None
+    hint_times: list[str] = []
     for entry in entries:
         task = tasks.get(ledger_core.task_key(student_id, entry["assignment_ref"]))
         records = task.get("attempts", {}) if task else {}
@@ -447,9 +458,9 @@ def parent_summary_prefill(
             elif attempt["phase"] == "delayed":
                 effective = records.get(attempt["attempt_id"], {}).get("effective_result") or attempt["result"]
                 delayed.append((attempt["attempt_id"], effective, attempt["at"]))
-        hint_count += len(entry["hints"])
-        if entry["hints"] and first_hint_at is None:
-            first_hint_at = min(hint["at"] for hint in entry["hints"])
+        hint_times.extend(hint["at"] for hint in entry["hints"])
+    hint_count = len(hint_times)
+    first_hint_at = min(hint_times) if hint_times else None
     delayed.sort(key=lambda row: (ledger_core.timestamp(row[2]), row[0]))
     lines: list[str] = [
         "【工程模拟演练】本摘要由工程模拟环境中的记录生成，仅供演练与确认流程验证，不代表任何真实学生的表现。",

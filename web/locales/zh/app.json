@@ -6873,5 +6873,6 @@
   "Confirm and save this version": "确认并保存这一版",
   "Parent summary confirmed and saved": "家长摘要已确认并保存",
   "Confirmed versions ({{count}})": "已确认版本（{{count}} 版）",
+  "New facts arrived while confirming; the latest evidence has been loaded. Please review and confirm again.": "确认期间有新事实写入，已载入最新证据；请核对后再确认。",
   "Newer facts arrived; this version does not cover them": "已有新事实，该版本不涵盖"
 }

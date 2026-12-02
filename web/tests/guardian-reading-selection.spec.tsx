@@ -6,6 +6,10 @@ import { initI18n } from "@/i18n/init";
 vi.mock("@/lib/guardian-api", () => ({
   getGuardianReport: vi.fn(), listGuardianRelationships: vi.fn(), getGuardianMaterials: vi.fn(),
   getGuardianRestrictions: vi.fn(), resetLearnerCredentials: vi.fn(), revokeMyGuardianRelationship: vi.fn(),
+  // Z23 review（B1）：设置页挂载跨学生待办面板所需的只读入口
+  fetchCoachTodos: vi.fn().mockResolvedValue({
+    state: "empty", learner_user_id: null, student_ref: null, todos: [], engineering_simulation: true,
+  }),
 }));
 vi.mock("@/features/settings/store/useStagedSettings", () => ({
   useStagedSettings: <T,>(_key: string, live: T, setLive: (value: T) => void) => [live, setLive],

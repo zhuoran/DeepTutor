@@ -15,15 +15,21 @@
 """
 from __future__ import annotations
 
+import csv
+import hashlib
+import json
 import sqlite3
 import time
+from pathlib import Path
 
 import pytest
 
 from deeptutor.student_today import coach_followup, ledger_core
+from tests.api.test_student_today import _rewrite_csv, _write_registry
 from tests.api.test_student_today import auth_on as auth_on  # noqa: F401（pytest fixture）
 from tests.api.test_student_today import env as env  # noqa: F401（pytest fixture）
 from tests.multi_user.test_student_today_retests import (
+    RC_KEY,
     _arrange,
     _future,
     retest_case,
@@ -72,11 +78,73 @@ def _summaries(case, learner, anchor="asg_school", coach="g1"):
         "assignment_id": anchor, "assignment_version": 1}, headers=case["h"](coach))
 
 
-def _confirm(case, learner, content, anchor="asg_school", coach="g1"):
-    return case["client"].post("/api/student-today/coach/parent-summaries", json={
+def _confirm(case, learner, content, anchor="asg_school", coach="g1", expected=None):
+    body = {
         "learner_user_id": case["uid_of"](learner),
         "assignment_ref": {"id": anchor, "version": 1},
-        "content": content}, headers=case["h"](coach))
+        "content": content}
+    if expected is not None:
+        body["expected_evidence_sha256"] = expected
+    return case["client"].post("/api/student-today/coach/parent-summaries", json=body,
+                               headers=case["h"](coach))
+
+
+ROUND2_REF = {"id": "pep_g5u_p8_rc_round2", "version": 1}
+
+
+def _swap_in_round2_item(env):
+    """为题池追加一道未曝光的合格复测题（新题族，供同一学生安排第二轮）。
+
+    纯追加：不动 RC_ITEM v1 及其审批链；逐文件重算 manifest 并刷新 registry。"""
+    reg = json.loads(env["registry"].read_text(encoding="utf-8"))
+    pkg = Path(reg["entries"][0]["package_root"])
+    item_path = pkg / "items.csv"
+    rows = list(csv.DictReader(item_path.open(newline="", encoding="utf-8")))
+    base = dict(rows[0])
+    row = dict(base)
+    row.update({
+        "id": ROUND2_REF["id"], "version": "1", "family_id": "fam_fixture_rc_round2",
+        "source_locator": "z23 review-fix 复测题（虚构，仅测试）",
+        "stem": "2.5×40=____", "options": "{}",
+        "uses": json.dumps(["reserved_check"]),
+        "answer_key": "pep_g5u_p8_rc_round2_v1",
+    })
+    rows.append(row)
+    _rewrite_csv(item_path, rows)
+    teacher = json.loads((pkg / "teacher_answers.json").read_text(encoding="utf-8"))
+    teacher["pep_g5u_p8_rc_round2_v1"] = {
+        "answer": "100",
+        "solution": "先算 25×40=1000，再把积缩小10倍得 100。",
+        "scoring_draft": teacher[RC_KEY]["scoring_draft"],
+    }
+    (pkg / "teacher_answers.json").write_text(json.dumps(teacher, ensure_ascii=False), encoding="utf-8")
+    reviews = json.loads((pkg / "reviews.json").read_text(encoding="utf-8"))
+    reviews.append({
+        "id": "ai_review_rc_round2_v1", "item_ref": ROUND2_REF,
+        "actor": {"kind": "human", "id": "reviewer_fixture"},
+        "at": "2026-11-21T17:00:00+08:00",
+        "checks": {"source": "pass", "edition": "pass", "completeness": "pass", "answer_method": "pass"},
+        "findings": ["z23 review-fix 复测题人审（仅测试）。"],
+    })
+    (pkg / "reviews.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
+    status = json.loads((pkg / "status_events.json").read_text(encoding="utf-8"))
+    status.append({
+        "event_id": "sev_fixture_rc_round2", "subject_ref": ROUND2_REF, "event_type": "approved",
+        "actor": {"kind": "human", "id": "reviewer_fixture"},
+        "at": "2026-11-21T18:00:00+08:00",
+        "reason": "z23 review-fix 复测题批准（仅测试）",
+        "supersedes_event_id": None, "evidence_refs": ["ai_review_rc_round2_v1"],
+        "scope_uses": ["reserved_check"],
+    })
+    (pkg / "status_events.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
+    manifest = json.loads((pkg / "manifest.json").read_text(encoding="utf-8"))
+    for name in list(manifest["files"]):
+        manifest["files"][name] = hashlib.sha256((pkg / name).read_bytes()).hexdigest()
+    (pkg / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    new_sha = hashlib.sha256((pkg / "manifest.json").read_bytes()).hexdigest()
+    for entry in reg["entries"]:
+        entry["package_manifest_sha256"] = new_sha
+    _write_registry(env, reg["entries"])
 
 
 def _row_count(db_path, table):
@@ -135,6 +203,8 @@ def test_todo_lifecycle_from_due_to_review_to_resolved(followup_case):
     review = todos[0]
     assert review["latest_independent"] == {
         "attempt_id": "att_z23_rt_1", "result": "correct", "at": review["latest_independent"]["at"]}
+    # 有独立复测作答在等判定：建议下一步固定为「先核对算理」，不套用通用文案
+    assert review["suggested_next_step"] == "已有独立复测作答，请核对算理并给出判定。"
     # 教练判定结项后：待办消失
     decide = client.post("/api/student-today/coach/retests/decision", json={
         "learner_user_id": case["uid_of"]("learner-a"), "retest_id": retest_id,
@@ -144,7 +214,7 @@ def test_todo_lifecycle_from_due_to_review_to_resolved(followup_case):
     assert _todos(case, "learner-a").json()["state"] == "empty"
 
 
-def test_todo_check_due_after_followup_decision(followup_case):
+def test_todo_check_due_after_followup_decision(followup_case, env):
     """回流判定（remediate）约定的下次检查时间未到不列；到期后→check_due，
     带判定标签与约定时间。"""
     case = followup_case
@@ -177,6 +247,20 @@ def test_todo_check_due_after_followup_decision(followup_case):
     assert todos[0]["retest_decision"] == "remediate"
     assert todos[0]["retest_next_check_at"] == next_check
     assert "需补练" in todos[0]["suggested_next_step"]
+    # B4：check_due 显示该轮真实独立作答，而不是「待验证」
+    assert todos[0]["latest_independent"] == {
+        "attempt_id": "att_z23_rt_1", "result": "correct",
+        "at": todos[0]["latest_independent"]["at"]}
+    # B4：判定后安排新一轮复测（到期未作答）→最新一轮覆盖旧状态，回到
+    # retest_due，且不借上一轮的独立结果冒充本轮结果。
+    # 题池追加一道未曝光复测题（fixture 原池已被第一轮曝光消耗）
+    _swap_in_round2_item(env)
+    again = _arrange(case, "learner-a", "asg_school", _future(3), item=ROUND2_REF)
+    assert again.status_code == 200, again.text
+    time.sleep(3.2)
+    todos = _todos(case, "learner-a").json()["todos"]
+    assert [t["category"] for t in todos] == ["retest_due"]
+    assert todos[0]["latest_independent"] is None
 
 
 def test_todo_handover_check_due(followup_case):
@@ -399,3 +483,118 @@ def test_followup_permission_boundaries(followup_case):
     g2_as_owner = _handover(case, "learner-b", owner=uid("g2"), next_step="B 的新计划")
     assert g2_as_owner.status_code == 400
     assert g2_as_owner.json()["detail"]["code"] == "owner_not_authorized"
+
+
+def test_todo_aggregate_across_students(followup_case):
+    """B1：不传 learner_user_id=跨学生待办汇总。
+
+    只有真实授权且已绑定的学员进入汇总（未绑定授权静默跳过）；条目携带
+    learner_user_id/learner_username 供跨学生列表展示；授权范围决定可见性；
+    既有单学生入口行为不变（含未绑定 404）。"""
+    from deeptutor.multi_user.guardians import authorize_guardian
+    from deeptutor.multi_user.identity import save_user
+
+    case = followup_case
+    client, h, uid = case["client"], case["h"], case["uid_of"]
+    a = _arrange(case, "learner-a", "asg_school", _future(3))
+    b = _arrange(case, "learner-b", "asg_b", _future(3))
+    assert a.status_code == 200 and b.status_code == 200
+    time.sleep(3.2)
+    agg = client.get("/api/student-today/coach/todos", headers=h("g1"))
+    assert agg.status_code == 200, agg.text
+    body = agg.json()
+    assert body["state"] == "ready"
+    assert body["learner_user_id"] is None and body["student_ref"] is None
+    assert len(body["todos"]) == 2
+    by_learner = {item["learner_user_id"]: item for item in body["todos"]}
+    assert set(by_learner) == {uid("learner-a"), uid("learner-b")}
+    for item in body["todos"]:
+        assert item["category"] == "retest_due"
+        assert item["learner_username"] in ("learner-a", "learner-b")
+    # g2 只负责 learner-a：汇总只见 learner-a 的条目
+    g2 = client.get("/api/student-today/coach/todos", headers=h("g2")).json()
+    assert [item["learner_username"] for item in g2["todos"]] == ["learner-a"]
+    # g3 无任何授权：空汇总而非报错
+    g3 = client.get("/api/student-today/coach/todos", headers=h("g3")).json()
+    assert g3["state"] == "empty" and g3["todos"] == []
+    # 授权但未绑定的学员静默跳过，不影响汇总
+    save_user("learner-c", "fixture-unused-hash", preset="learner")
+    authorize_guardian(uid("g1"), uid("learner-c"), ["assign_materials"])
+    after = client.get("/api/student-today/coach/todos", headers=h("g1")).json()
+    assert {item["learner_username"] for item in after["todos"]} == {"learner-a", "learner-b"}
+    # 单学生入口不变：learner-c 未绑定 → 404（而非进入汇总报错路径）
+    single = client.get("/api/student-today/coach/todos",
+                       params={"learner_user_id": uid("learner-c")}, headers=h("g1"))
+    assert single.status_code == 404
+    assert single.json()["detail"]["code"] == "learner_unbound"
+
+
+def test_handover_authorized_coaches_dropdown(followup_case):
+    """B2：交接接口按学员反查并返回全部授权教练（authorized_coaches）。
+
+    A（g1）能在数据源里看到 B（g2），无授权的 g3 不在列；GET 与保存响应一致。"""
+    case = followup_case
+    client, h, uid = case["client"], case["h"], case["uid_of"]
+    r = _handovers(case, "learner-a", coach="g1")
+    assert r.status_code == 200, r.text
+    coaches = r.json()["authorized_coaches"]
+    assert {(c["user_id"], c["username"]) for c in coaches} == {
+        (uid("g1"), "g1"), (uid("g2"), "g2")}
+    # 保存交接的响应同样携带（供保存后仍能渲染下拉）
+    saved = _handover(case, "learner-a", next_step="交接给 g2 跟进",
+                      owner=uid("g2"), coach="g1")
+    assert saved.status_code == 200, saved.text
+    assert {c["username"] for c in saved.json()["authorized_coaches"]} == {"g1", "g2"}
+    # B 视角同数据源：g2 也能看到 g1（用于把负责人指回 A）
+    r2 = _handovers(case, "learner-a", coach="g2")
+    assert {c["username"] for c in r2.json()["authorized_coaches"]} == {"g1", "g2"}
+    # learner-b 只有 g1 负责：下拉不含 g2/g3
+    rb = _handovers(case, "learner-b", coach="g1")
+    assert {c["username"] for c in rb.json()["authorized_coaches"]} == {"g1"}
+
+
+def test_parent_summary_confirm_binds_expected_fingerprint(followup_case):
+    """B3：确认绑定编辑时事实指纹，不把确认瞬间的新指纹盖到旧草稿上。
+
+    期间有新事实→409 summary_facts_changed 且零写入；不传指纹=向后兼容；
+    指纹匹配后确认成功并落盘该指纹；纯空白内容 400。"""
+    case = followup_case
+    sha0 = _summaries(case, "learner-a").json()["current_sha"]
+    # 新事实：保存一条交接（指纹含 handover_id）
+    saved = _handover(case, "learner-a", next_step="先补练乘法算理")
+    assert saved.status_code == 200, saved.text
+    sha1 = _summaries(case, "learner-a").json()["current_sha"]
+    assert sha1 != sha0
+    before = _row_count(case["db"], "coach_parent_summaries")
+    # 用旧指纹确认：明确冲突，不静默重绑
+    stale = _confirm(case, "learner-a", "旧指纹草稿", expected=sha0)
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"]["code"] == "summary_facts_changed"
+    assert _row_count(case["db"], "coach_parent_summaries") == before
+    # 向后兼容：不传指纹仍可确认（落盘用当前指纹）
+    legacy = _confirm(case, "learner-a", "无指纹兼容确认")
+    assert legacy.status_code == 200, legacy.text
+    # 匹配指纹的确认成功且证据指纹即所见指纹
+    ok = _confirm(case, "learner-a", "新指纹草稿", expected=sha1)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["summary"]["evidence_sha256"] == sha1
+    # 纯空白内容拒绝
+    blank = _confirm(case, "learner-a", "   ")
+    assert blank.status_code == 400
+    assert blank.json()["detail"]["code"] == "invalid_content"
+
+
+def test_handover_and_next_step_blank_validation(followup_case):
+    """空白校验：next_step/交接备注只有空白时拒绝，零写入。"""
+    case = followup_case
+    ok = _handover(case, "learner-a", next_step="正常交接先落一行")
+    assert ok.status_code == 200, ok.text  # 首次成功写入惰性建表
+    before = _row_count(case["db"], "coach_handovers")
+    r = _handover(case, "learner-a", next_step="   ")
+    assert r.status_code == 400
+    assert r.json()["detail"]["code"] == "invalid_next_step"
+    r = _handover(case, "learner-a", next_step="补练乘法算理", note="  ")
+    assert r.status_code == 400
+    assert r.json()["detail"]["code"] == "invalid_note"
+    assert _row_count(case["db"], "coach_handovers") == before
+

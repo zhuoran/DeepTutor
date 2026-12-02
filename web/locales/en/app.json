@@ -6873,5 +6873,6 @@
   "Confirm and save this version": "Confirm and save this version",
   "Parent summary confirmed and saved": "Parent summary confirmed and saved",
   "Confirmed versions ({{count}})": "Confirmed versions ({{count}})",
+  "New facts arrived while confirming; the latest evidence has been loaded. Please review and confirm again.": "New facts arrived while confirming; the latest evidence has been loaded. Please review and confirm again.",
   "Newer facts arrived; this version does not cover them": "Newer facts arrived; this version does not cover them"
 }

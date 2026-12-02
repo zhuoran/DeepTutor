@@ -3,6 +3,8 @@
 // Z23 教练待办（只读投影）：在途复测待复核 / 复测到期未作答 / 判定后跟进到期 /
 // 交接约定检查到期。每条只呈现台账与复测表的真实事实（原答、已给帮助、最近独立
 // 结果、负责人、下一步），不发明教学阈值；点击「打开锚定任务」回到既有任务证据流。
+// Z23 review 修复：learnerUserId 可选——不传=跨学生汇总（Guardian 设置页入口），
+// 条目携带学员身份，点击打开=先选中学生再锚定其精确版本任务。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -42,12 +44,22 @@ const OVERDUE_CATEGORIES = new Set<CoachTodoItem["category"]>([
 ]);
 
 interface Props {
-  learnerUserId: string;
+  // 单学生模式=只看该学员；不传=跨学生汇总（服务端按教练授权范围聚合）
+  learnerUserId?: string | null;
   reloadKey: number;
-  onSelectTask: (ref: CoachRef) => void;
+  // 单学生模式：在当前表单内锚定任务（GuardianCoachAnswerForm 挂载）
+  onSelectTask?: (ref: CoachRef) => void;
+  // 跨学生模式：条目点击=选中学生并锚定其任务（Guardian 设置页挂载）
+  onSelectTodo?: (item: CoachTodoItem) => void;
 }
 
-export function CoachTodoPanel({ learnerUserId, reloadKey, onSelectTask }: Props) {
+export function CoachTodoPanel({
+  learnerUserId,
+  reloadKey,
+  onSelectTask,
+  onSelectTodo,
+}: Props) {
+  const aggregate = !learnerUserId;
   const { t, i18n } = useTranslation();
   const gen = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -63,7 +75,7 @@ export function CoachTodoPanel({ learnerUserId, reloadKey, onSelectTask }: Props
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    void fetchCoachTodos(learnerUserId, controller.signal)
+    void fetchCoachTodos(learnerUserId ?? undefined, controller.signal)
       .then((res) => {
         if (current !== gen.current || controller.signal.aborted) return;
         setTodos(res.todos);
@@ -119,12 +131,17 @@ export function CoachTodoPanel({ learnerUserId, reloadKey, onSelectTask }: Props
         <ul className="space-y-2">
           {todos.map((item) => (
             <li
-              key={`${item.category}:${
+              key={`${item.learner_user_id ?? ""}:${item.category}:${
                 item.retest_id ?? item.handover?.handover_id ?? item.objective_ref?.id
               }`}
               className="space-y-1.5 rounded-md border border-[var(--border)] p-2"
             >
               <div className="flex flex-wrap items-center gap-2">
+                {aggregate && (
+                  <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 font-medium">
+                    {t("Student")}: {item.learner_username ?? item.learner_user_id}
+                  </span>
+                )}
                 <span
                   className={
                     OVERDUE_CATEGORIES.has(item.category)
@@ -140,11 +157,18 @@ export function CoachTodoPanel({ learnerUserId, reloadKey, onSelectTask }: Props
                 {item.objective_ref && (
                   <button
                     type="button"
-                    onClick={() =>
-                      item.anchor_assignment_ref &&
-                      onSelectTask(item.anchor_assignment_ref)
+                    onClick={() => {
+                      if (!item.anchor_assignment_ref) return;
+                      if (aggregate) {
+                        if (item.learner_user_id) onSelectTodo?.(item);
+                      } else {
+                        onSelectTask?.(item.anchor_assignment_ref);
+                      }
+                    }}
+                    disabled={
+                      !item.anchor_assignment_ref ||
+                      (aggregate && (!item.learner_user_id || !onSelectTodo))
                     }
-                    disabled={!item.anchor_assignment_ref}
                     className="ml-auto rounded-md border border-[var(--border)] px-2 py-0.5 disabled:opacity-50"
                   >
                     {t("Open anchor task")}
