@@ -1,5 +1,5 @@
 {
-  "fingerprint": "a403a8402f65e626ca7c3ad34006fecb43cd86a52da8210b6df704fe0449d303",
+  "fingerprint": "a42e5e0c7650207baa2a1dd6caa88c9c6b02cd6fcdffcf2332f66f340abe8c9c",
   "routers": {
     "deeptutor.api.routers.auth:router": [
       {
@@ -788,6 +788,14 @@
       {
         "path": "/knowledge-bases/{kb_name}",
         "name": "get_knowledge_base_details",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/knowledge-bases/{kb_name}/ima-files",
+        "name": "list_ima_kb_files",
         "kind": "http",
         "methods": [
           "GET"
@@ -1605,6 +1613,86 @@
         "kind": "http",
         "methods": [
           "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/photo-intake/photos",
+        "name": "upload_photo",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/student-today/coach/photo-intake/recognitions",
+        "name": "recognize_photo",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/student-today/coach/photo-intake/photos",
+        "name": "coach_photos",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/photo-intake/photos/{photo_id}/file",
+        "name": "coach_photo_file",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/photo-intake/recognitions/{recognition_id}/crop",
+        "name": "coach_recognition_crop",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/todos",
+        "name": "coach_todos",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/handovers",
+        "name": "coach_handovers",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/handovers",
+        "name": "save_handover_route",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/student-today/coach/parent-summaries",
+        "name": "coach_parent_summaries",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/student-today/coach/parent-summaries",
+        "name": "confirm_parent_summary",
+        "kind": "http",
+        "methods": [
+          "POST"
         ]
       }
     ],
@@ -3736,6 +3824,38 @@
         ]
       },
       {
+        "path": "/providers/github-copilot/auth/status",
+        "name": "get_github_copilot_auth_status",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/providers/github-copilot/auth/start",
+        "name": "start_github_copilot_auth",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/providers/github-copilot/auth/cancel",
+        "name": "cancel_github_copilot_auth",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/providers/github-copilot/auth/logout",
+        "name": "logout_github_copilot_auth",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
         "path": "/providers/openai-codex/models/reasoning-effort",
         "name": "update_openai_codex_reasoning_effort",
         "kind": "http",
@@ -4455,6 +4575,96 @@
         "kind": "http",
         "methods": [
           "PUT"
+        ]
+      }
+    ],
+    "deeptutor.api.routers.workspace_files:router": [
+      {
+        "path": "/files",
+        "name": "list_files",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/files/grant",
+        "name": "get_grant",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/files/grant",
+        "name": "post_grant",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/files/grant",
+        "name": "delete_grant",
+        "kind": "http",
+        "methods": [
+          "DELETE"
+        ]
+      },
+      {
+        "path": "/files/folders",
+        "name": "post_folder",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/files/upload",
+        "name": "post_upload",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/files/rename",
+        "name": "patch_rename",
+        "kind": "http",
+        "methods": [
+          "PATCH"
+        ]
+      },
+      {
+        "path": "/files",
+        "name": "delete_file",
+        "kind": "http",
+        "methods": [
+          "DELETE"
+        ]
+      },
+      {
+        "path": "/files/trash",
+        "name": "get_trash",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/files/restore",
+        "name": "post_restore",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
+        "path": "/files/preview",
+        "name": "get_preview",
+        "kind": "http",
+        "methods": [
+          "GET"
         ]
       }
     ],
@@ -5680,6 +5890,30 @@
         ]
       },
       {
+        "path": "/{partner_id}/scheduled-tasks/{job_id}",
+        "name": "get_partner_task",
+        "kind": "http",
+        "methods": [
+          "GET"
+        ]
+      },
+      {
+        "path": "/{partner_id}/scheduled-tasks/{job_id}",
+        "name": "edit_partner_task",
+        "kind": "http",
+        "methods": [
+          "PUT"
+        ]
+      },
+      {
+        "path": "/{partner_id}/scheduled-tasks",
+        "name": "schedule_partner_task",
+        "kind": "http",
+        "methods": [
+          "POST"
+        ]
+      },
+      {
         "path": "/{partner_id}/history/page",
         "name": "get_partner_history_page",
         "kind": "http",
@@ -5955,6 +6189,14 @@
       }
     ],
     "deeptutor.api.routers.attachments:router": [
+      {
+        "path": "/{session_id}/{attachment_id}/{filename:path}",
+        "name": "get_attachment",
+        "kind": "http",
+        "methods": [
+          "HEAD"
+        ]
+      },
       {
         "path": "/{session_id}/{attachment_id}/{filename:path}",
         "name": "get_attachment",

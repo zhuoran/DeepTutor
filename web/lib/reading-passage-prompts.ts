@@ -64,9 +64,16 @@ const KANA_HANGUL = /[\u3040-\u30ff\uac00-\ud7af]/;
  */
 export function translationTarget(passage: string, uiLanguage: string): string {
   // Absent UI language falls back to the product default, Simplified Chinese.
-  const ui = (uiLanguage || "zh").toLowerCase().split(/[-_]/)[0] || "zh";
+  const normalized = (uiLanguage || "zh").trim().toLowerCase().replaceAll("_", "-");
+  const isTraditionalChinese =
+    normalized === "zh-tw" ||
+    normalized === "zh-hk" ||
+    normalized === "zh-mo" ||
+    normalized.startsWith("zh-hant");
+  const ui = normalized.split("-", 1)[0] || "zh";
   const kanaOrHangul = KANA_HANGUL.test(passage);
   const chinese = HAN.test(passage) && !kanaOrHangul;
+  if (isTraditionalChinese) return chinese ? "en" : "zh-Hant";
   if (ui === "zh") return chinese ? "en" : "zh";
   if (ui === "en") return chinese || kanaOrHangul ? "en" : "zh";
   return ui;

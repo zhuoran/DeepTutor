@@ -31,6 +31,7 @@ from __future__ import annotations
 from typing import Any
 
 from deeptutor.services.config.model_catalog import ModelCatalogService
+from deeptutor.services.model_selection.llm import declared_reasoning_levels
 
 from .paths import get_owner_path_service
 
@@ -104,7 +105,7 @@ def personal_llm_rows() -> list[dict[str, Any]]:
             model_id = str(model.get("id") or "")
             if not model_id:
                 continue
-            row: dict[str, Any] = {
+            row = {
                 "profile_id": profile_id,
                 "model_id": model_id,
                 "name": model.get("name") or model_id,
@@ -119,15 +120,9 @@ def personal_llm_rows() -> list[dict[str, Any]]:
                 "source": "personal",
                 "available": True,
             }
-            # Publish only a real list, matching list_llm_options; a null
-            # crashes the frontend's `!== undefined` guard (Z18).
-            supported_levels = model.get("codex_supported_reasoning_levels")
-            if isinstance(supported_levels, list):
-                row["supported_reasoning_efforts"] = [
-                    str(level).strip().lower()
-                    for level in supported_levels
-                    if str(level).strip()
-                ]
+            levels = declared_reasoning_levels(model.get("codex_supported_reasoning_levels"))
+            if levels is not None:
+                row["supported_reasoning_efforts"] = levels
             rows.append(row)
     return rows
 
